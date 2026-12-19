@@ -1,0 +1,121 @@
+mod git;
+mod lsp;
+mod pty;
+mod search;
+mod settings;
+mod tree_sitter_outline;
+mod watcher;
+mod workspace;
+
+use git::{
+    get_git_status, git_commit, git_discard_file, git_get_diff, git_init_repo, git_stage_all,
+    git_stage_file, git_unstage_all, git_unstage_file,
+};
+use lsp::{
+    lsp_completion, lsp_definition, lsp_did_change, lsp_did_close, lsp_did_open, lsp_did_save,
+    lsp_hover, lsp_stop_all,
+};
+use pty::{kill_pty_session, resize_pty, spawn_pty, write_pty};
+use search::{replace_in_workspace, search_in_workspace};
+use serde::Serialize;
+use settings::{get_settings, save_settings};
+use std::env;
+use tauri::Manager;
+use tree_sitter_outline::{close_document_outline, parse_document_outline};
+use workspace::{
+    close_workspace, copy_entry, create_directory, create_file, delete_entry, list_directory_tree,
+    open_containing_folder, open_workspace_folder, read_file_content, rename_entry,
+    write_file_content, AppState, CommandError,
+};
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeEnvironment {
+    pub app_name: String,
+    pub app_version: String,
+    pub platform: String,
+    pub session_type: String,
+    pub desktop_environment: String,
+}
+
+#[tauri::command]
+fn get_runtime_environment() -> Result<RuntimeEnvironment, CommandError> {
+    let session_type = env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".to_string());
+    let desktop_environment =
+        env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "GNOME".to_string());
+
+    Ok(RuntimeEnvironment {
+        app_name: "StudioHook".to_string(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: env::consts::OS.to_string(),
+        session_type,
+        desktop_environment,
+    })
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(AppState::default())
+        .setup(|app| {
+            let path = settings::settings_path(app.handle())
+                .map_err(|error| std::io::Error::other(error.message))?;
+            let loaded = settings::load_settings(&path);
+            app.state::<AppState>().settings.initialize(loaded);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_runtime_environment,
+            get_settings,
+            save_settings,
+            open_workspace_folder,
+            close_workspace,
+            list_directory_tree,
+            read_file_content,
+            write_file_content,
+            create_file,
+            create_directory,
+            rename_entry,
+            delete_entry,
+            copy_entry,
+            open_containing_folder,
+            search_in_workspace,
+            replace_in_workspace,
+            get_git_status,
+            git_init_repo,
+            git_stage_file,
+            git_unstage_file,
+            git_stage_all,
+            git_unstage_all,
+            git_commit,
+            git_get_diff,
+            git_discard_file,
+            parse_document_outline,
+            close_document_outline,
+            lsp_did_open,
+            lsp_did_change,
+            lsp_did_save,
+            lsp_did_close,
+            lsp_completion,
+            lsp_hover,
+            lsp_definition,
+            lsp_stop_all,
+            spawn_pty,
+            write_pty,
+            resize_pty
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building StudioHook application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let state = app_handle.state::<AppState>();
+            kill_pty_session(&state);
+            if let Ok(mut lsp_guard) = state.lsp.lock() {
+                lsp_guard.stop_all();
+            };
+            watcher::stop_workspace_watcher(&state);
+        }
+    });
+}

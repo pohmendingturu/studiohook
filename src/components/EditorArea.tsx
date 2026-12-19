@@ -1,0 +1,1762 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  acceptCompletion,
+  autocompletion,
+  Completion,
+  CompletionContext,
+  CompletionResult,
+  completionStatus,
+  snippet,
+  snippetCompletion,
+} from '@codemirror/autocomplete';
+import { css } from '@codemirror/lang-css';
+import { javascript } from '@codemirror/lang-javascript';
+import { json } from '@codemirror/lang-json';
+import { markdown } from '@codemirror/lang-markdown';
+import { rust } from '@codemirror/lang-rust';
+import {
+  foldAll,
+  HighlightStyle,
+  indentUnit,
+  LanguageDescription,
+  syntaxHighlighting,
+  unfoldAll,
+} from '@codemirror/language';
+import { languages } from '@codemirror/language-data';
+import { Diagnostic, lintGutter, setDiagnostics } from '@codemirror/lint';
+import {
+  ChangeSpec,
+  Compartment,
+  EditorSelection,
+  EditorState,
+  Extension,
+  Prec,
+  StateEffect,
+  StateField,
+  Text,
+} from '@codemirror/state';
+import {
+  EditorView,
+  hoverTooltip,
+  keymap,
+  showTooltip,
+  Tooltip,
+  ViewUpdate,
+} from '@codemirror/view';
+import { tags } from '@lezer/highlight';
+import { basicSetup } from 'codemirror';
+import { Braces, ChevronRight, FolderOpen, Save, X } from 'lucide-react';
+import {
+  AppSettings,
+  DocumentSymbolNode,
+  lspCompletion,
+  lspDefinition,
+  LspDiagnosticItem,
+  lspHover,
+  TextEditDelta,
+} from '../lib/ipc';
+import { GruvboxFileIcon } from './GruvboxFileIcon';
+import { SaveMode } from './SideBar';
+import { ThemePreference } from './TitleBar';
+
+export interface OpenDocumentTab {
+  path: string;
+  name: string;
+  language: string;
+  content: string;
+  isDirty: boolean;
+}
+
+export type EditorFileConflict =
+  | { kind: 'modified' }
+  | { kind: 'deleted' }
+  | { kind: 'renamed'; toPath: string };
+
+export type EditorConflictAction =
+  | 'reload'
+  | 'keep-local'
+  | 'restore'
+  | 'close'
+  | 'load-renamed';
+
+export interface EditorJumpTarget {
+  path: string;
+  line: number;
+  column: number;
+  nonce: number;
+}
+
+export interface EditorActionRequest {
+  id: number;
+  type: 'show-hover' | 'fold-all' | 'unfold-all';
+}
+
+interface EditorAreaProps {
+  workspacePath: string | null;
+  tabs: OpenDocumentTab[];
+  activeTabPath: string | null;
+  themePreference: ThemePreference;
+  editorSettings: AppSettings['editor'];
+  saveMode: SaveMode;
+  conflict: EditorFileConflict | null;
+  diagnostics: LspDiagnosticItem[];
+  symbols: DocumentSymbolNode[];
+  jumpTarget: EditorJumpTarget | null;
+  actionRequest?: EditorActionRequest | null;
+  onSelectTab: (path: string) => void;
+  onCloseTab: (path: string) => void;
+  onCloseOtherTabs: (keepPath: string) => void;
+  onCloseAllTabs: () => void;
+  onDirtyChange: (path: string, isDirty: boolean) => void;
+  onDocumentChange: (
+    path: string,
+    content: string,
+    edits: TextEditDelta[],
+  ) => void;
+  onSaveTab: (path: string, content: string) => void;
+  onResolveConflict: (path: string, action: EditorConflictAction) => void;
+  onCursorChange: (line: number, column: number) => void;
+  onJumpToLocation: (filePath: string, line: number, column: number) => void;
+  onOpenWorkspace: () => void;
+}
+
+interface EditorContextMenuState {
+  x: number;
+  y: number;
+  kind: 'editor' | 'tab';
+  tabPath: string;
+}
+
+interface ResolvedLanguageExtension {
+  extension: Extension;
+  pendingDescription: LanguageDescription | null;
+}
+
+const MINIMAP_COLORS = [
+  '#fb4934',
+  '#b8bb26',
+  '#fabd2f',
+  '#83a598',
+  '#d3869b',
+  '#a89984',
+  '#fe8019',
+];
+
+const UTF8_ENCODER = new TextEncoder();
+const setLspHoverTooltipEffect = StateEffect.define<Tooltip | null>();
+
+const lspHoverTooltipField = StateField.define<Tooltip | null>({
+  create() {
+    return null;
+  },
+  update(value, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(setLspHoverTooltipEffect)) {
+        return effect.value;
+      }
+    }
+    if (tr.docChanged || tr.selection) {
+      return null;
+    }
+    return value;
+  },
+  provide: (field) => showTooltip.from(field),
+});
+
+const HTML5_BOILERPLATE_TEMPLATE = [
+  '<!DOCTYPE html>',
+  '<html lang="${1:en}">',
+  '<head>',
+  '  <meta charset="UTF-8">',
+  '  <meta name="viewport" content="width=device-width, initial-scale=1.0">',
+  '  <title>${2:Document}</title>',
+  '</head>',
+  '<body>',
+  '  ${}',
+  '</body>',
+  '</html>',
+].join('\n');
+
+const HTML5_BOILERPLATE_PREVIEW = [
+  '<!DOCTYPE html>',
+  '<html lang="en">',
+  '<head>',
+  '  <meta charset="UTF-8">',
+  '  <meta name="viewport" content="width=device-width, initial-scale=1.0">',
+  '  <title>Document</title>',
+  '</head>',
+  '<body>',
+  '  ',
+  '</body>',
+  '</html>',
+].join('\n');
+
+function isHtmlFilePath(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  return (
+    lower.endsWith('.html') ||
+    lower.endsWith('.htm') ||
+    lower.endsWith('.xhtml')
+  );
+}
+
+function isInsideNonHtmlBlock(docTextBefore: string): boolean {
+  const lower = docTextBefore.toLowerCase();
+
+  const lastCommentOpen = lower.lastIndexOf('<!--');
+  const lastCommentClose = lower.lastIndexOf('-->');
+  if (lastCommentOpen > lastCommentClose) return true;
+
+  const isUnclosedRawBlock = (tagName: string): boolean => {
+    const openIdx = lower.lastIndexOf(`<${tagName}`);
+    if (openIdx === -1) return false;
+    const nextChar = lower[openIdx + tagName.length + 1];
+    if (
+      nextChar !== undefined &&
+      nextChar !== '>' &&
+      nextChar !== ' ' &&
+      nextChar !== '\t' &&
+      nextChar !== '\n' &&
+      nextChar !== '\r' &&
+      nextChar !== '/'
+    ) {
+      return false;
+    }
+    const closeIdx = lower.lastIndexOf(`</${tagName}`);
+    if (closeIdx > openIdx) return false;
+    return lower.indexOf('>', openIdx) !== -1;
+  };
+
+  return isUnclosedRawBlock('script') || isUnclosedRawBlock('style');
+}
+
+function matchHtmlBoilerplateTrigger(
+  doc: Text,
+  pos: number,
+): { from: number; to: number; text: string } | null {
+  const line = doc.lineAt(pos);
+  const before = doc.sliceString(line.from, pos);
+  const match = /(?:^|\s)(!|html:5)$/.exec(before);
+  if (!match) return null;
+
+  const token = match[1];
+  const from = pos - token.length;
+  const docBefore = doc.sliceString(0, from);
+  if (isInsideNonHtmlBlock(docBefore)) return null;
+
+  return { from, to: pos, text: token };
+}
+
+function createHtmlBoilerplateInfoDom(): Node {
+  const pre = document.createElement('pre');
+  pre.textContent = HTML5_BOILERPLATE_PREVIEW;
+  pre.style.margin = '0';
+  pre.style.padding = '4px 6px';
+  pre.style.fontFamily = "'JetBrains Mono', 'Fira Code', 'Source Code Pro', monospace";
+  pre.style.fontSize = '13px';
+  pre.style.lineHeight = '1.45';
+  pre.style.whiteSpace = 'pre';
+  pre.style.color = '#ebdbb2';
+  return pre;
+}
+
+function utf8ByteLength(value: string): number {
+  return UTF8_ENCODER.encode(value).length;
+}
+
+function utf16OffsetToUtf8Metrics(
+  doc: Text,
+  offset: number,
+): { byte: number; row: number; column: number } {
+  const safeOffset = Math.max(0, Math.min(offset, doc.length));
+  const line = doc.lineAt(safeOffset);
+  const row = line.number - 1;
+  const column = utf8ByteLength(doc.sliceString(line.from, safeOffset));
+  const byte = utf8ByteLength(doc.sliceString(0, safeOffset));
+  return { byte, row, column };
+}
+
+function findEnclosingSymbolChain(
+  symbols: DocumentSymbolNode[],
+  line: number,
+): string[] {
+  for (const symbol of symbols) {
+    if (line >= symbol.startLine && line <= symbol.endLine) {
+      const nested = findEnclosingSymbolChain(symbol.children, line);
+      return [symbol.name, ...nested];
+    }
+  }
+  return [];
+}
+
+function selectCurrentLineCommand(view: EditorView): boolean {
+  const doc = view.state.doc;
+  const ranges = view.state.selection.ranges.map((range) => {
+    const startLine = doc.lineAt(range.from);
+    const endLine = doc.lineAt(range.to);
+    const isFullLineSelection =
+      range.from === startLine.from &&
+      range.to === (endLine.number < doc.lines ? endLine.to + 1 : endLine.to);
+
+    if (isFullLineSelection && endLine.number < doc.lines) {
+      const nextLine = doc.line(endLine.number + 1);
+      const nextTo = nextLine.number < doc.lines ? nextLine.to + 1 : nextLine.to;
+      return EditorSelection.range(startLine.from, nextTo);
+    }
+
+    const to = endLine.number < doc.lines ? endLine.to + 1 : endLine.to;
+    return EditorSelection.range(startLine.from, to);
+  });
+
+  view.dispatch({
+    selection: EditorSelection.create(ranges, view.state.selection.mainIndex),
+    scrollIntoView: true,
+  });
+  return true;
+}
+
+function indentSelectionCommand(view: EditorView): boolean {
+  const { state } = view;
+  const { doc, selection } = state;
+  const indentation = ' '.repeat(state.tabSize);
+
+  if (selection.ranges.length === 1 && selection.main.empty) {
+    const pos = selection.main.head;
+    view.dispatch({
+      changes: { from: pos, to: pos, insert: indentation },
+      selection: EditorSelection.cursor(pos + indentation.length),
+      scrollIntoView: true,
+    });
+    return true;
+  }
+
+  const lineNumbers = new Set<number>();
+  for (const range of selection.ranges) {
+    const startLine = doc.lineAt(range.from).number;
+    const endPos =
+      !range.empty && range.to > range.from && doc.lineAt(range.to).from === range.to
+        ? range.to - 1
+        : range.to;
+    const endLine = doc.lineAt(endPos).number;
+    for (let ln = startLine; ln <= endLine; ln += 1) {
+      lineNumbers.add(ln);
+    }
+  }
+
+  const changes: ChangeSpec[] = Array.from(lineNumbers)
+    .sort((a, b) => a - b)
+    .map((ln) => {
+      const line = doc.line(ln);
+      return { from: line.from, insert: indentation };
+    });
+
+  view.dispatch({
+    changes,
+    scrollIntoView: true,
+  });
+  return true;
+}
+
+function outdentSelectionCommand(view: EditorView): boolean {
+  const { state } = view;
+  const { doc, selection } = state;
+  const indentation = ' '.repeat(state.tabSize);
+
+  const lineNumbers = new Set<number>();
+  for (const range of selection.ranges) {
+    const startLine = doc.lineAt(range.from).number;
+    const endPos =
+      !range.empty && range.to > range.from && doc.lineAt(range.to).from === range.to
+        ? range.to - 1
+        : range.to;
+    const endLine = doc.lineAt(endPos).number;
+    for (let ln = startLine; ln <= endLine; ln += 1) {
+      lineNumbers.add(ln);
+    }
+  }
+
+  const changes: ChangeSpec[] = [];
+  for (const ln of Array.from(lineNumbers).sort((a, b) => a - b)) {
+    const line = doc.line(ln);
+    const text = line.text;
+    let removeCount = 0;
+    if (text.startsWith('\t')) {
+      removeCount = 1;
+    } else if (text.startsWith(indentation)) {
+      removeCount = indentation.length;
+    } else if (text.startsWith(' ')) {
+      removeCount = 1;
+    }
+    if (removeCount > 0) {
+      changes.push({ from: line.from, to: line.from + removeCount, insert: '' });
+    }
+  }
+
+  if (changes.length === 0) return true;
+  view.dispatch({
+    changes,
+    scrollIntoView: true,
+  });
+  return true;
+}
+
+const gruvboxHighlightStyle = HighlightStyle.define([
+  { tag: [tags.keyword, tags.operatorKeyword, tags.controlKeyword], color: '#fb4934' },
+  {
+    tag: [tags.function(tags.variableName), tags.function(tags.propertyName)],
+    color: '#b8bb26',
+  },
+  { tag: [tags.typeName, tags.className, tags.namespace], color: '#fabd2f' },
+  { tag: [tags.string, tags.special(tags.string)], color: '#b8bb26' },
+  { tag: [tags.number, tags.bool, tags.atom], color: '#d3869b' },
+  { tag: [tags.variableName], color: '#ebdbb2' },
+  { tag: [tags.definition(tags.variableName), tags.propertyName], color: '#83a598' },
+  { tag: [tags.operator, tags.punctuation], color: '#fe8019' },
+  {
+    tag: [tags.comment, tags.lineComment, tags.blockComment],
+    color: '#928374',
+    fontStyle: 'italic',
+  },
+  { tag: [tags.heading], color: '#b8bb26', fontWeight: '700' },
+  { tag: [tags.tagName], color: '#fe8019' },
+  { tag: [tags.attributeName], color: '#fabd2f' },
+]);
+
+function getStaticLanguageExtension(fileName: string): Extension | null {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.tsx')) return javascript({ typescript: true, jsx: true });
+  if (lower.endsWith('.ts') || lower.endsWith('.mts') || lower.endsWith('.cts')) {
+    return javascript({ typescript: true, jsx: false });
+  }
+  if (lower.endsWith('.jsx')) return javascript({ typescript: false, jsx: true });
+  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
+    return javascript({ typescript: false, jsx: false });
+  }
+  if (lower.endsWith('.rs')) return rust();
+  if (lower.endsWith('.css')) return css();
+  if (lower.endsWith('.json') || lower.endsWith('.jsonc')) return json();
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
+    return markdown({ codeLanguages: languages });
+  }
+  return null;
+}
+
+function getFallbackLanguageExtension(fileName: string): Extension {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.scss')) return css();
+  return [];
+}
+
+function resolveInitialLanguageExtension(
+  fileName: string,
+): ResolvedLanguageExtension {
+  const staticExtension = getStaticLanguageExtension(fileName);
+  if (staticExtension !== null) {
+    return {
+      extension: staticExtension,
+      pendingDescription: null,
+    };
+  }
+
+  const matched = LanguageDescription.matchFilename(languages, fileName);
+  if (!matched) {
+    return {
+      extension: getFallbackLanguageExtension(fileName),
+      pendingDescription: null,
+    };
+  }
+
+  if (matched.support) {
+    return {
+      extension: matched.support,
+      pendingDescription: null,
+    };
+  }
+
+  return {
+    extension: getFallbackLanguageExtension(fileName),
+    pendingDescription: matched,
+  };
+}
+
+function getThemeExtension(theme: ThemePreference): Extension {
+  const bg = theme === 'gruvbox-hard' ? '#222425' : '#282828';
+  return [
+    EditorView.theme(
+      {
+        '&': {
+          backgroundColor: bg,
+          color: '#ebdbb2',
+        },
+        '.cm-gutters': {
+          backgroundColor: bg,
+          color: '#665c54',
+        },
+        '.cm-tooltip.cm-tooltip-hover': {
+          backgroundColor: '#242424',
+          border: '1px solid #504945',
+          color: '#ebdbb2',
+          borderRadius: '6px',
+          padding: '6px 10px',
+          maxWidth: '480px',
+          maxHeight: '220px',
+          overflow: 'auto',
+          fontFamily: "'JetBrains Mono', 'Fira Code', 'Source Code Pro', monospace",
+          fontSize: '13px',
+          lineHeight: '1.5',
+          whiteSpace: 'pre-wrap',
+        },
+        '.cm-tooltip.cm-tooltip-autocomplete': {
+          backgroundColor: '#242424',
+          border: '1px solid #504945',
+          color: '#ebdbb2',
+          borderRadius: '6px',
+        },
+        '.cm-tooltip-autocomplete > ul > li[aria-selected]': {
+          backgroundColor: '#3c3836',
+          color: '#fbf1c7',
+        },
+      },
+      { dark: true },
+    ),
+    syntaxHighlighting(gruvboxHighlightStyle),
+  ];
+}
+
+function getEditorSettingsExtension(settings: AppSettings['editor']): Extension {
+  const fontFamily = `'${settings.fontFamily}', 'Fira Code', 'Source Code Pro', monospace`;
+  const ligatureValue = settings.ligatures ? 'normal' : 'none';
+  const featureSettings = settings.ligatures
+    ? '"liga" 1, "calt" 1'
+    : '"liga" 0, "calt" 0';
+
+  return [
+    EditorState.tabSize.of(settings.tabSize),
+    indentUnit.of(' '.repeat(settings.tabSize)),
+    settings.wordWrap ? EditorView.lineWrapping : [],
+    EditorView.theme({
+      '&': {
+        fontFamily,
+        fontSize: `${settings.fontSize}px`,
+        fontVariantLigatures: ligatureValue,
+        fontFeatureSettings: featureSettings,
+      },
+      '.cm-scroller': {
+        fontFamily: `${fontFamily} !important`,
+        fontVariantLigatures: ligatureValue,
+        fontFeatureSettings: featureSettings,
+      },
+      '.cm-content': {
+        fontVariantLigatures: ligatureValue,
+        fontFeatureSettings: featureSettings,
+      },
+    }),
+  ];
+}
+
+function mapLspDiagnosticsToCodeMirror(
+  doc: Text,
+  items: LspDiagnosticItem[],
+): Diagnostic[] {
+  const result: Diagnostic[] = [];
+  for (const item of items) {
+    const startLineNum = Math.min(Math.max(1, item.startLine), doc.lines);
+    const startLineObj = doc.line(startLineNum);
+    const from = Math.min(
+      startLineObj.from + Math.max(0, item.startColumn - 1),
+      startLineObj.to,
+    );
+
+    const endLineNum = Math.min(
+      Math.max(startLineNum, item.endLine),
+      doc.lines,
+    );
+    const endLineObj = doc.line(endLineNum);
+    let to = Math.min(
+      endLineObj.from + Math.max(0, item.endColumn - 1),
+      endLineObj.to,
+    );
+    if (to <= from && from < doc.length) {
+      to = Math.min(from + 1, doc.length);
+    }
+
+    result.push({
+      from,
+      to,
+      severity: item.severity,
+      message: item.message,
+      source: item.source,
+    });
+  }
+  return result;
+}
+
+export function EditorArea({
+  workspacePath,
+  tabs,
+  activeTabPath,
+  themePreference,
+  editorSettings,
+  saveMode,
+  conflict,
+  diagnostics,
+  symbols,
+  jumpTarget,
+  actionRequest,
+  onSelectTab,
+  onCloseTab,
+  onCloseOtherTabs,
+  onCloseAllTabs,
+  onDirtyChange,
+  onDocumentChange,
+  onSaveTab,
+  onResolveConflict,
+  onCursorChange,
+  onJumpToLocation,
+  onOpenWorkspace,
+}: EditorAreaProps) {
+  const [currentLine, setCurrentLine] = useState(1);
+  const [minimapLines, setMinimapLines] = useState<string[]>([]);
+  const [contextMenu, setContextMenu] = useState<EditorContextMenuState | null>(null);
+
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const languageCompartmentRef = useRef(new Compartment());
+  const themeCompartmentRef = useRef(new Compartment());
+  const editorSettingsCompartmentRef = useRef(new Compartment());
+  const docStatesRef = useRef(new Map<string, EditorState>());
+  const savedContentsRef = useRef(new Map<string, string>());
+  const activePathRef = useRef<string | null>(activeTabPath);
+  const handledJumpNonceRef = useRef<number | null>(null);
+  const handledActionIdRef = useRef<number | null>(null);
+  const languageLoadSeqRef = useRef(0);
+  const callbacksRef = useRef({
+    onDirtyChange,
+    onDocumentChange,
+    onSaveTab,
+    onCursorChange,
+    onJumpToLocation,
+  });
+
+  callbacksRef.current = {
+    onDirtyChange,
+    onDocumentChange,
+    onSaveTab,
+    onCursorChange,
+    onJumpToLocation,
+  };
+  activePathRef.current = activeTabPath;
+
+  const activeTab = tabs.find((tab) => tab.path === activeTabPath) ?? null;
+
+  const buildLspExtensions = (): Extension[] => {
+    const htmlEmmetCompletionSource = (
+      context: CompletionContext,
+    ): CompletionResult | null => {
+      const path = activePathRef.current;
+      if (!path || !isHtmlFilePath(path)) return null;
+
+      const match = matchHtmlBoilerplateTrigger(context.state.doc, context.pos);
+      if (!match) return null;
+
+      return {
+        from: match.from,
+        options: [
+          snippetCompletion(HTML5_BOILERPLATE_TEMPLATE, {
+            label: match.text,
+            detail: 'Emmet Abbreviation',
+            info: createHtmlBoilerplateInfoDom,
+            type: 'snippet',
+            boost: 99,
+          }),
+        ],
+        validFor: /^(?:!|html:5)$/,
+      };
+    };
+
+    const completionSource = async (
+      context: CompletionContext,
+    ): Promise<CompletionResult | null> => {
+      const path = activePathRef.current;
+      if (!path) return null;
+
+      const word = context.matchBefore(/[\w$]+/);
+      const isTriggerChar =
+        context.explicit ||
+        Boolean(word) ||
+        context.matchBefore(/\.$|::$/) !== null;
+      if (!isTriggerChar) return null;
+
+      const lineInfo = context.state.doc.lineAt(context.pos);
+      const line = lineInfo.number;
+      const column = context.pos - lineInfo.from + 1;
+
+      try {
+        const items = await lspCompletion(path, line, column);
+        if (items.length === 0) return null;
+
+        const options: Completion[] = items.map((item) => ({
+          label: item.label,
+          type: item.kind,
+          detail: item.detail,
+          info: item.documentation,
+          apply: item.insertText ?? item.label,
+        }));
+
+        return {
+          from: word ? word.from : context.pos,
+          options,
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const editorShortcutKeymap = Prec.high(
+      keymap.of([
+        {
+          key: 'Tab',
+          run(view) {
+            if (completionStatus(view.state) === 'active') {
+              return acceptCompletion(view);
+            }
+            const path = activePathRef.current;
+            if (path && isHtmlFilePath(path)) {
+              const selection = view.state.selection.main;
+              if (selection.empty) {
+                const match = matchHtmlBoilerplateTrigger(
+                  view.state.doc,
+                  selection.head,
+                );
+                if (match) {
+                  snippet(HTML5_BOILERPLATE_TEMPLATE)(
+                    view,
+                    { label: match.text },
+                    match.from,
+                    match.to,
+                  );
+                  return true;
+                }
+              }
+            }
+            return indentSelectionCommand(view);
+          },
+        },
+        {
+          key: 'Shift-Tab',
+          run: outdentSelectionCommand,
+        },
+        {
+          key: 'Ctrl-l',
+          run: selectCurrentLineCommand,
+        },
+      ]),
+    );
+
+    const lspHoverExtension = hoverTooltip(async (view, pos) => {
+      const path = activePathRef.current;
+      if (!path) return null;
+
+      const lineInfo = view.state.doc.lineAt(pos);
+      const line = lineInfo.number;
+      const column = pos - lineInfo.from + 1;
+
+      try {
+        const result = await lspHover(path, line, column);
+        if (!result || !result.contents.trim()) return null;
+
+        return {
+          pos,
+          above: true,
+          create() {
+            const dom = document.createElement('div');
+            dom.className = 'cm-lsp-hover-content';
+            dom.textContent = result.contents;
+            return { dom };
+          },
+        };
+      } catch {
+        return null;
+      }
+    });
+
+    const lspDefinitionClickExtension = EditorView.domEventHandlers({
+      mousedown(event, view) {
+        if (!event.ctrlKey || event.button !== 0) return false;
+        const path = activePathRef.current;
+        if (!path) return false;
+
+        const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+        if (pos === null) return false;
+
+        const lineInfo = view.state.doc.lineAt(pos);
+        const line = lineInfo.number;
+        const column = pos - lineInfo.from + 1;
+
+        void lspDefinition(path, line, column)
+          .then((locations) => {
+            const first = locations[0];
+            if (first) {
+              callbacksRef.current.onJumpToLocation(
+                first.filePath,
+                first.startLine,
+                first.startColumn,
+              );
+            }
+          })
+          .catch(() => {
+            // Abaikan jika server bahasa tidak mengembalikan lokasi
+          });
+
+        return true;
+      },
+    });
+
+    return [
+      editorShortcutKeymap,
+      lspHoverTooltipField,
+      autocompletion({
+        override: [htmlEmmetCompletionSource, completionSource],
+        activateOnTyping: true,
+      }),
+      lspHoverExtension,
+      lspDefinitionClickExtension,
+    ];
+  };
+
+  const buildUpdateListener = () =>
+    EditorView.updateListener.of((update: ViewUpdate) => {
+      const path = activePathRef.current;
+      if (!path) return;
+
+      docStatesRef.current.set(path, update.state);
+
+      if (update.docChanged) {
+        const text = update.state.doc.toString();
+        const baseline = savedContentsRef.current.get(path) ?? '';
+        callbacksRef.current.onDirtyChange(path, text !== baseline);
+        setMinimapLines(text.split('\n').slice(0, 90));
+
+        const collectedEdits: TextEditDelta[] = [];
+        update.changes.iterChanges((fromA, toA, _fromB, toB) => {
+          const startPos = utf16OffsetToUtf8Metrics(update.startState.doc, fromA);
+          const oldEndPos = utf16OffsetToUtf8Metrics(update.startState.doc, toA);
+          const newEndPos = utf16OffsetToUtf8Metrics(update.state.doc, toB);
+          collectedEdits.push({
+            startByte: startPos.byte,
+            oldEndByte: oldEndPos.byte,
+            newEndByte: newEndPos.byte,
+            startRow: startPos.row,
+            startColumn: startPos.column,
+            oldEndRow: oldEndPos.row,
+            oldEndColumn: oldEndPos.column,
+            newEndRow: newEndPos.row,
+            newEndColumn: newEndPos.column,
+          });
+        });
+
+        callbacksRef.current.onDocumentChange(
+          path,
+          text,
+          collectedEdits.length === 1 ? collectedEdits : [],
+        );
+      }
+
+      if (update.selectionSet || update.docChanged) {
+        const head = update.state.selection.main.head;
+        const lineInfo = update.state.doc.lineAt(head);
+        const line = lineInfo.number;
+        const column = head - lineInfo.from + 1;
+        setCurrentLine(line);
+        callbacksRef.current.onCursorChange(line, column);
+      }
+    });
+
+  useEffect(() => {
+    const openPaths = new Set(tabs.map((tab) => tab.path));
+    for (const key of docStatesRef.current.keys()) {
+      if (!openPaths.has(key)) {
+        docStatesRef.current.delete(key);
+        savedContentsRef.current.delete(key);
+      }
+    }
+    for (const tab of tabs) {
+      if (!tab.isDirty) {
+        savedContentsRef.current.set(tab.path, tab.content);
+      } else if (!savedContentsRef.current.has(tab.path)) {
+        savedContentsRef.current.set(tab.path, tab.content);
+      }
+    }
+  }, [tabs]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    for (const tab of tabs) {
+      if (tab.isDirty) continue;
+      const currentState = docStatesRef.current.get(tab.path);
+      if (!currentState || currentState.doc.toString() === tab.content) continue;
+
+      savedContentsRef.current.set(tab.path, tab.content);
+      const nextState = currentState.update({
+        changes: {
+          from: 0,
+          to: currentState.doc.length,
+          insert: tab.content,
+        },
+      }).state;
+      docStatesRef.current.set(tab.path, nextState);
+      if (activeTabPath === tab.path && view) {
+        view.setState(nextState);
+        const lineInfo = nextState.doc.lineAt(nextState.selection.main.head);
+        setCurrentLine(lineInfo.number);
+        setMinimapLines(tab.content.split('\n').slice(0, 90));
+      }
+    }
+  }, [activeTabPath, tabs]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const handleClose = () => setContextMenu(null);
+    const handleEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setContextMenu(null);
+    };
+    window.addEventListener('click', handleClose);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      window.removeEventListener('click', handleClose);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [contextMenu]);
+
+  useEffect(() => {
+    const hostEl = hostRef.current;
+    if (!hostEl) return;
+
+    const languageCompartment = languageCompartmentRef.current;
+    const themeCompartment = themeCompartmentRef.current;
+    const editorSettingsCompartment = editorSettingsCompartmentRef.current;
+
+    const view = new EditorView({
+      state: EditorState.create({
+        doc: '',
+        extensions: [
+          basicSetup,
+          lintGutter(),
+          ...buildLspExtensions(),
+          languageCompartment.of([]),
+          themeCompartment.of(getThemeExtension(themePreference)),
+          editorSettingsCompartment.of(
+            getEditorSettingsExtension(editorSettings),
+          ),
+          buildUpdateListener(),
+        ],
+      }),
+      parent: hostEl,
+    });
+
+    viewRef.current = view;
+
+    return () => {
+      view.destroy();
+      viewRef.current = null;
+    };
+  }, [activeTab === null]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !activeTab) return;
+
+    const targetPath = activeTab.path;
+    const targetName = activeTab.name;
+    const languageCompartment = languageCompartmentRef.current;
+    const themeCompartment = themeCompartmentRef.current;
+    const editorSettingsCompartment = editorSettingsCompartmentRef.current;
+    const { extension: initialLanguageExt, pendingDescription } =
+      resolveInitialLanguageExtension(targetName);
+
+    let nextState = docStatesRef.current.get(targetPath);
+    if (!nextState) {
+      savedContentsRef.current.set(targetPath, activeTab.content);
+      nextState = EditorState.create({
+        doc: activeTab.content,
+        extensions: [
+          basicSetup,
+          lintGutter(),
+          ...buildLspExtensions(),
+          languageCompartment.of(initialLanguageExt),
+          themeCompartment.of(getThemeExtension(themePreference)),
+          editorSettingsCompartment.of(
+            getEditorSettingsExtension(editorSettings),
+          ),
+          buildUpdateListener(),
+        ],
+      });
+      docStatesRef.current.set(targetPath, nextState);
+    }
+
+    view.setState(nextState);
+    view.dispatch({
+      effects: [
+        languageCompartment.reconfigure(initialLanguageExt),
+        themeCompartment.reconfigure(getThemeExtension(themePreference)),
+        editorSettingsCompartment.reconfigure(
+          getEditorSettingsExtension(editorSettings),
+        ),
+      ],
+    });
+
+    const head = view.state.selection.main.head;
+    const lineInfo = view.state.doc.lineAt(head);
+    setCurrentLine(lineInfo.number);
+    callbacksRef.current.onCursorChange(lineInfo.number, head - lineInfo.from + 1);
+    setMinimapLines(view.state.doc.toString().split('\n').slice(0, 90));
+    view.focus();
+
+    const requestId = ++languageLoadSeqRef.current;
+    if (!pendingDescription) {
+      return;
+    }
+
+    let cancelled = false;
+    void pendingDescription
+      .load()
+      .then((support) => {
+        if (
+          cancelled ||
+          languageLoadSeqRef.current !== requestId ||
+          viewRef.current !== view ||
+          activePathRef.current !== targetPath
+        ) {
+          return;
+        }
+        view.dispatch({
+          effects: languageCompartment.reconfigure(support),
+        });
+      })
+      .catch(() => {
+        // Biarkan fallback tetap aktif jika parser bahasa gagal dimuat
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab?.path]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !activeTab) return;
+    const cmDiagnostics = mapLspDiagnosticsToCodeMirror(
+      view.state.doc,
+      diagnostics,
+    );
+    view.dispatch(setDiagnostics(view.state, cmDiagnostics));
+  }, [activeTab?.path, diagnostics]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !activeTab || !jumpTarget) return;
+    if (jumpTarget.path !== activeTab.path) return;
+    if (handledJumpNonceRef.current === jumpTarget.nonce) return;
+
+    handledJumpNonceRef.current = jumpTarget.nonce;
+    const doc = view.state.doc;
+    const targetLine = Math.min(Math.max(1, jumpTarget.line), doc.lines);
+    const lineInfo = doc.line(targetLine);
+    const targetCol = Math.min(
+      Math.max(1, jumpTarget.column),
+      lineInfo.length + 1,
+    );
+    const pos = lineInfo.from + targetCol - 1;
+
+    view.dispatch({
+      selection: { anchor: pos },
+      effects: EditorView.scrollIntoView(pos, { y: 'center' }),
+    });
+    view.focus();
+  }, [activeTab?.path, jumpTarget]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !activeTab || !actionRequest) return;
+    if (handledActionIdRef.current === actionRequest.id) return;
+    handledActionIdRef.current = actionRequest.id;
+
+    if (actionRequest.type === 'fold-all') {
+      foldAll(view);
+      view.focus();
+      return;
+    }
+
+    if (actionRequest.type === 'unfold-all') {
+      unfoldAll(view);
+      view.focus();
+      return;
+    }
+
+    if (actionRequest.type === 'show-hover') {
+      const path = activePathRef.current;
+      if (!path) return;
+      const head = view.state.selection.main.head;
+      const lineInfo = view.state.doc.lineAt(head);
+      const line = lineInfo.number;
+      const column = head - lineInfo.from + 1;
+
+      void lspHover(path, line, column)
+        .then((result) => {
+          if (viewRef.current !== view || activePathRef.current !== path) return;
+          if (!result || !result.contents.trim()) return;
+          const hoverContent = result.contents;
+          view.dispatch({
+            effects: setLspHoverTooltipEffect.of({
+              pos: head,
+              above: true,
+              create() {
+                const dom = document.createElement('div');
+                dom.className = 'cm-lsp-hover-content';
+                dom.textContent = hoverContent;
+                return { dom };
+              },
+            }),
+          });
+        })
+        .catch(() => {
+          // Abaikan jika server bahasa tidak mengembalikan hover
+        });
+    }
+  }, [activeTab, actionRequest]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !activeTab) return;
+    view.dispatch({
+      effects: themeCompartmentRef.current.reconfigure(getThemeExtension(themePreference)),
+    });
+  }, [themePreference, activeTab]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !activeTab) return;
+    view.dispatch({
+      effects: editorSettingsCompartmentRef.current.reconfigure(
+        getEditorSettingsExtension(editorSettings),
+      ),
+    });
+  }, [editorSettings, activeTab]);
+
+  useEffect(() => {
+    const handleEditorKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.ctrlKey &&
+        !event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === 's'
+      ) {
+        if (!activeTabPath || !viewRef.current) return;
+        event.preventDefault();
+        const latestText = viewRef.current.state.doc.toString();
+        savedContentsRef.current.set(activeTabPath, latestText);
+        callbacksRef.current.onSaveTab(activeTabPath, latestText);
+        return;
+      }
+
+      if (event.key === 'F12') {
+        if (!activeTabPath || !viewRef.current) return;
+        event.preventDefault();
+        const view = viewRef.current;
+        const head = view.state.selection.main.head;
+        const lineInfo = view.state.doc.lineAt(head);
+        const line = lineInfo.number;
+        const column = head - lineInfo.from + 1;
+
+        void lspDefinition(activeTabPath, line, column)
+          .then((locations) => {
+            const first = locations[0];
+            if (first) {
+              callbacksRef.current.onJumpToLocation(
+                first.filePath,
+                first.startLine,
+                first.startColumn,
+              );
+            }
+          })
+          .catch(() => {
+            // Abaikan jika server bahasa tidak mengembalikan lokasi
+          });
+      }
+    };
+
+    window.addEventListener('keydown', handleEditorKeyDown);
+    return () => window.removeEventListener('keydown', handleEditorKeyDown);
+  }, [activeTabPath]);
+
+  const enclosingSymbols = useMemo(
+    () => findEnclosingSymbolChain(symbols, currentLine),
+    [symbols, currentLine],
+  );
+
+  const handleGoToDefinitionFromMenu = () => {
+    const view = viewRef.current;
+    const path = activePathRef.current;
+    if (!view || !path) return;
+    const head = view.state.selection.main.head;
+    const lineInfo = view.state.doc.lineAt(head);
+    const line = lineInfo.number;
+    const column = head - lineInfo.from + 1;
+
+    void lspDefinition(path, line, column)
+      .then((locations) => {
+        const first = locations[0];
+        if (first) {
+          callbacksRef.current.onJumpToLocation(
+            first.filePath,
+            first.startLine,
+            first.startColumn,
+          );
+        }
+      })
+      .catch(() => {
+        // Abaikan jika server bahasa tidak mengembalikan lokasi
+      });
+  };
+
+  const handleEditorCut = async () => {
+    const view = viewRef.current;
+    if (!view) return;
+    const { from, to } = view.state.selection.main;
+    if (from === to) return;
+    const selected = view.state.sliceDoc(from, to);
+    try {
+      await navigator.clipboard.writeText(selected);
+      view.dispatch({ changes: { from, to, insert: '' } });
+    } catch {
+      // Abaikan jika clipboard ditolak
+    }
+    view.focus();
+  };
+
+  const handleEditorCopy = async () => {
+    const view = viewRef.current;
+    if (!view) return;
+    const { from, to } = view.state.selection.main;
+    if (from === to) return;
+    const selected = view.state.sliceDoc(from, to);
+    try {
+      await navigator.clipboard.writeText(selected);
+    } catch {
+      // Abaikan jika clipboard ditolak
+    }
+    view.focus();
+  };
+
+  const handleEditorPaste = async () => {
+    const view = viewRef.current;
+    if (!view) return;
+    try {
+      const text = await navigator.clipboard.readText();
+      const { from, to } = view.state.selection.main;
+      view.dispatch({
+        changes: { from, to, insert: text },
+        selection: { anchor: from + text.length },
+      });
+    } catch {
+      // Abaikan jika clipboard kosong atau ditolak
+    }
+    view.focus();
+  };
+
+  const handleEditorSelectAll = () => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      selection: { anchor: 0, head: view.state.doc.length },
+    });
+    view.focus();
+  };
+
+  const handleCopyFilePath = async (relPath: string, full: boolean) => {
+    const value =
+      full && workspacePath ? `${workspacePath}/${relPath}` : relPath;
+    try {
+      await navigator.clipboard.writeText(value);
+    } catch {
+      // Abaikan jika clipboard ditolak
+    }
+  };
+
+  if (!activeTab) {
+    return (
+      <main className="editor-area">
+        <div className="editor-welcome">
+          <div className="rh-card welcome-card">
+            <div className="welcome-card-title">StudioHook</div>
+            <div className="card-subtitle">Gruvbox Material • Fedora Workstation</div>
+            <span>
+              Buka folder proyek untuk menyunting berkas dan menjalankan shell interaktif.
+            </span>
+
+            <div className="shortcut-grid">
+              <div className="shortcut-row">
+                <span>Buka Folder Proyek</span>
+                <span className="shortcut-hint">Ctrl+O</span>
+              </div>
+              <div className="shortcut-row">
+                <span>File Baru / Folder Baru</span>
+                <span className="shortcut-hint">Ctrl+N / Ctrl+Shift+N</span>
+              </div>
+              <div className="shortcut-row">
+                <span>Toggle Side Bar / Panel Bawah</span>
+                <span className="shortcut-hint">Ctrl+B / Ctrl+J</span>
+              </div>
+              <div className="shortcut-row">
+                <span>Command Palette</span>
+                <span className="shortcut-hint">Ctrl+Shift+P</span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="primary-action-btn"
+              onClick={onOpenWorkspace}
+            >
+              <FolderOpen size={14} />
+              <span>Buka Folder Proyek</span>
+            </button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
+  const pathSegments = activeTab.path.split('/');
+
+  return (
+    <main className="editor-area">
+      <div className="editor-tabs">
+        <div className="editor-tabs-list" role="tablist" aria-label="Dokumen Terbuka">
+          {tabs.map((tab) => {
+            const isActive = tab.path === activeTab.path;
+            return (
+              <div
+                key={tab.path}
+                role="tab"
+                aria-selected={isActive}
+                tabIndex={0}
+                className={`editor-tab ${isActive ? 'is-active' : ''}`}
+                onClick={() => onSelectTab(tab.path)}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  setContextMenu({
+                    x: Math.min(event.clientX, window.innerWidth - 250),
+                    y: Math.min(event.clientY, window.innerHeight - 220),
+                    kind: 'tab',
+                    tabPath: tab.path,
+                  });
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    onSelectTab(tab.path);
+                  }
+                }}
+              >
+                <GruvboxFileIcon fileName={tab.name} size={14} />
+                <span>{tab.name}</span>
+                {tab.isDirty ? (
+                  <span className="tab-dirty-dot" title="Perubahan belum disimpan" />
+                ) : null}
+                <button
+                  type="button"
+                  className="tab-close-btn"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onCloseTab(tab.path);
+                  }}
+                  aria-label={`Tutup ${tab.name}`}
+                  title="Tutup Tab (Ctrl+W)"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="editor-breadcrumb">
+        <div className="breadcrumb-path">
+          {pathSegments.map((segment, index) => {
+            const isLast = index === pathSegments.length - 1;
+            return (
+              <span key={`${segment}-${index}`} className="breadcrumb-path">
+                {index > 0 ? (
+                  <span className="breadcrumb-sep">
+                    <ChevronRight size={13} />
+                  </span>
+                ) : null}
+                {isLast ? (
+                  <span className="breadcrumb-current">
+                    <GruvboxFileIcon fileName={segment} size={14} />
+                    <span>{segment}</span>
+                  </span>
+                ) : (
+                  <span>{segment}</span>
+                )}
+              </span>
+            );
+          })}
+          <span className="breadcrumb-sep">
+            <ChevronRight size={13} />
+          </span>
+          <span className="breadcrumb-symbol">
+            <Braces size={13} />
+            <span>
+              {enclosingSymbols.length > 0
+                ? `${enclosingSymbols.join(' › ')} (Ln ${currentLine})`
+                : `line ${currentLine}`}
+            </span>
+          </span>
+        </div>
+
+        <div className="breadcrumb-actions">
+          {activeTab.isDirty ? (
+            <button
+              type="button"
+              className="save-pill-btn"
+              onClick={() => {
+                if (!viewRef.current) return;
+                const latestText = viewRef.current.state.doc.toString();
+                savedContentsRef.current.set(activeTab.path, latestText);
+                onSaveTab(activeTab.path, latestText);
+              }}
+              aria-label="Simpan berkas"
+              title={
+                saveMode === 'afterDelay'
+                  ? 'Auto Save aktif (klik untuk simpan sekarang)'
+                  : 'Simpan (Ctrl+S)'
+              }
+            >
+              <Save size={13} />
+              <span>{saveMode === 'afterDelay' ? 'Menyimpan...' : 'Simpan'}</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {conflict ? (
+        <section
+          className={`editor-conflict-banner is-${conflict.kind}`}
+          role="alert"
+          aria-live="polite"
+        >
+          <div className="editor-conflict-copy">
+            <strong>
+              {conflict.kind === 'modified'
+                ? 'Berkas berubah di disk'
+                : conflict.kind === 'deleted'
+                  ? 'Berkas dihapus dari disk'
+                  : 'Berkas dipindahkan di disk'}
+            </strong>
+            <span>
+              {conflict.kind === 'modified'
+                ? 'Perubahan lokal tetap aman sampai Anda memilih tindakan.'
+                : conflict.kind === 'deleted'
+                  ? 'Tab dan teks lokal tetap terbuka.'
+                  : `Lokasi baru: ${conflict.toPath}`}
+            </span>
+          </div>
+          <div className="editor-conflict-actions">
+            {conflict.kind === 'modified' ? (
+              <>
+                <button
+                  type="button"
+                  className="editor-conflict-btn is-primary"
+                  onClick={() => onResolveConflict(activeTab.path, 'reload')}
+                >
+                  Muat Ulang dari Disk
+                </button>
+                <button
+                  type="button"
+                  className="editor-conflict-btn"
+                  onClick={() => onResolveConflict(activeTab.path, 'keep-local')}
+                >
+                  Pertahankan Lokal
+                </button>
+              </>
+            ) : conflict.kind === 'deleted' ? (
+              <>
+                <button
+                  type="button"
+                  className="editor-conflict-btn is-primary"
+                  onClick={() => onResolveConflict(activeTab.path, 'restore')}
+                >
+                  Simpan Ulang ke Disk
+                </button>
+                <button
+                  type="button"
+                  className="editor-conflict-btn"
+                  onClick={() => onResolveConflict(activeTab.path, 'close')}
+                >
+                  Tutup Tab
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="editor-conflict-btn is-primary"
+                  onClick={() => onResolveConflict(activeTab.path, 'load-renamed')}
+                >
+                  Muat dari Lokasi Baru
+                </button>
+                <button
+                  type="button"
+                  className="editor-conflict-btn"
+                  onClick={() => onResolveConflict(activeTab.path, 'keep-local')}
+                >
+                  Pertahankan Lokal
+                </button>
+              </>
+            )}
+          </div>
+        </section>
+      ) : null}
+
+      <div
+        className="editor-surface"
+        onContextMenu={(event) => {
+          event.preventDefault();
+          setContextMenu({
+            x: Math.min(event.clientX, window.innerWidth - 250),
+            y: Math.min(event.clientY, window.innerHeight - 280),
+            kind: 'editor',
+            tabPath: activeTab.path,
+          });
+        }}
+      >
+        <div ref={hostRef} className="cm-host" />
+
+        <div className="editor-minimap" aria-hidden="true">
+          <div className="minimap-viewport" />
+          {minimapLines.map((lineText, idx) => {
+            const trimmedLength = lineText.trim().length;
+            if (trimmedLength === 0) {
+              return <div key={idx} style={{ height: '2px' }} />;
+            }
+            const widthPercent = Math.min(100, Math.max(18, trimmedLength * 1.6));
+            const color = MINIMAP_COLORS[idx % MINIMAP_COLORS.length];
+            return (
+              <div
+                key={idx}
+                className="minimap-line"
+                style={{
+                  width: `${widthPercent}%`,
+                  backgroundColor: color,
+                }}
+              />
+            );
+          })}
+        </div>
+      </div>
+
+      {contextMenu ? (
+        <div
+          className="context-menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          role="menu"
+          onClick={(event) => event.stopPropagation()}
+        >
+          {contextMenu.kind === 'editor' ? (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  handleGoToDefinitionFromMenu();
+                }}
+              >
+                <span>Go to Definition</span>
+                <span className="shortcut-hint">F12</span>
+              </button>
+
+              <div className="context-menu-separator" />
+
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  void handleEditorCut();
+                }}
+              >
+                <span>Cut</span>
+                <span className="shortcut-hint">Ctrl+X</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  void handleEditorCopy();
+                }}
+              >
+                <span>Copy</span>
+                <span className="shortcut-hint">Ctrl+C</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  void handleEditorPaste();
+                }}
+              >
+                <span>Paste</span>
+                <span className="shortcut-hint">Ctrl+V</span>
+              </button>
+
+              <div className="context-menu-separator" />
+
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  handleEditorSelectAll();
+                }}
+              >
+                <span>Select All</span>
+                <span className="shortcut-hint">Ctrl+A</span>
+              </button>
+
+              <div className="context-menu-separator" />
+
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  void handleCopyFilePath(contextMenu.tabPath, true);
+                }}
+              >
+                <span>Copy Path</span>
+                <span className="shortcut-hint">Ctrl+Alt+C</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  void handleCopyFilePath(contextMenu.tabPath, false);
+                }}
+              >
+                <span>Copy Relative Path</span>
+                <span className="shortcut-hint">Ctrl+Shift+Alt+C</span>
+              </button>
+
+              <div className="context-menu-separator" />
+
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  if (!viewRef.current) return;
+                  const latestText = viewRef.current.state.doc.toString();
+                  savedContentsRef.current.set(activeTab.path, latestText);
+                  onSaveTab(activeTab.path, latestText);
+                }}
+              >
+                <span>Save File</span>
+                <span className="shortcut-hint">Ctrl+S</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  const target = contextMenu.tabPath;
+                  setContextMenu(null);
+                  onCloseTab(target);
+                }}
+              >
+                <span>Close</span>
+                <span className="shortcut-hint">Ctrl+W</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  const target = contextMenu.tabPath;
+                  setContextMenu(null);
+                  onCloseOtherTabs(target);
+                }}
+              >
+                <span>Close Others</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  onCloseAllTabs();
+                }}
+              >
+                <span>Close All</span>
+                <span className="shortcut-hint">Ctrl+K Ctrl+W</span>
+              </button>
+
+              <div className="context-menu-separator" />
+
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  const target = contextMenu.tabPath;
+                  setContextMenu(null);
+                  void handleCopyFilePath(target, true);
+                }}
+              >
+                <span>Copy Path</span>
+                <span className="shortcut-hint">Ctrl+Alt+C</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  const target = contextMenu.tabPath;
+                  setContextMenu(null);
+                  void handleCopyFilePath(target, false);
+                }}
+              >
+                <span>Copy Relative Path</span>
+                <span className="shortcut-hint">Ctrl+Shift+Alt+C</span>
+              </button>
+            </>
+          )}
+        </div>
+      ) : null}
+    </main>
+  );
+}

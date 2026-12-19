@@ -1,0 +1,491 @@
+import { useEffect, useState } from 'react';
+import {
+  Check,
+  FileCode,
+  FolderOpen,
+  GitBranch,
+  Minus,
+  Plus,
+  RefreshCw,
+  Undo2,
+  X,
+} from 'lucide-react';
+import {
+  gitCommit,
+  gitDiscardFile,
+  GitFileChange,
+  gitGetDiff,
+  gitInitRepo,
+  gitStageAll,
+  gitStageFile,
+  GitStatusSummary,
+  gitUnstageAll,
+  gitUnstageFile,
+  WorkspaceRoot,
+} from '../lib/ipc';
+import { GruvboxFileIcon } from './GruvboxFileIcon';
+
+interface GitPanelProps {
+  workspace: WorkspaceRoot | null;
+  status: GitStatusSummary | null;
+  isLoading: boolean;
+  errorMessage: string | null;
+  onOpenWorkspace: () => void;
+  onRefreshStatus: () => Promise<void>;
+  onSelectFile: (filePath: string) => void;
+  onRefreshWorkspace: () => Promise<void>;
+  onFilesModified: (modifiedPaths: string[]) => Promise<void>;
+}
+
+interface ActiveDiffState {
+  path: string;
+  staged: boolean;
+  content: string;
+}
+
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (typeof err === 'object' && err !== null && 'message' in err) {
+    const candidate = (err as { message: unknown }).message;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate;
+    }
+  }
+  return fallback;
+}
+
+function formatStatusBadge(item: GitFileChange): {
+  label: string;
+  tone: 'is-added' | 'is-modified' | 'is-deleted' | 'is-conflict';
+} {
+  if (item.untracked) {
+    return { label: 'U', tone: 'is-added' };
+  }
+  if (
+    item.indexStatus === 'U' ||
+    item.worktreeStatus === 'U' ||
+    (item.indexStatus === 'A' && item.worktreeStatus === 'A') ||
+    (item.indexStatus === 'D' && item.worktreeStatus === 'D')
+  ) {
+    return { label: '!', tone: 'is-conflict' };
+  }
+  const code = item.staged ? item.indexStatus : item.worktreeStatus;
+  if (code === 'A') return { label: 'A', tone: 'is-added' };
+  if (code === 'D') return { label: 'D', tone: 'is-deleted' };
+  if (code === 'R') return { label: 'R', tone: 'is-modified' };
+  if (code === 'C') return { label: 'C', tone: 'is-added' };
+  return { label: 'M', tone: 'is-modified' };
+}
+
+export function GitPanel({
+  workspace,
+  status,
+  isLoading,
+  errorMessage,
+  onOpenWorkspace,
+  onRefreshStatus,
+  onSelectFile,
+  onRefreshWorkspace,
+  onFilesModified,
+}: GitPanelProps) {
+  const [commitMessage, setCommitMessage] = useState('');
+  const [isBusy, setIsBusy] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [pendingDiscard, setPendingDiscard] = useState<GitFileChange | null>(null);
+  const [activeDiff, setActiveDiff] = useState<ActiveDiffState | null>(null);
+
+  useEffect(() => {
+    setActiveDiff(null);
+    setPendingDiscard(null);
+    setFeedback(null);
+  }, [workspace?.path]);
+
+  const busy = isBusy || isLoading;
+
+  const runGitAction = async (
+    action: () => Promise<void>,
+    refreshTreeAfter = false,
+  ) => {
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      await action();
+      await onRefreshStatus();
+      if (refreshTreeAfter) {
+        await onRefreshWorkspace();
+      }
+    } catch (err) {
+      setFeedback(extractErrorMessage(err, 'Operasi Git gagal dijalankan.'));
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleOpenDiff = async (item: GitFileChange) => {
+    setFeedback(null);
+    try {
+      const diffText = await gitGetDiff(item.path, item.staged);
+      setActiveDiff({
+        path: item.path,
+        staged: item.staged,
+        content: diffText,
+      });
+    } catch (err) {
+      setFeedback(extractErrorMessage(err, 'Gagal memuat diff berkas.'));
+    }
+  };
+
+  const handleCommit = async () => {
+    if (!commitMessage.trim() || !status || status.staged.length === 0) return;
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const summary = await gitCommit(commitMessage);
+      setCommitMessage('');
+      setActiveDiff(null);
+      setFeedback(summary);
+      await onRefreshStatus();
+    } catch (err) {
+      setFeedback(extractErrorMessage(err, 'Gagal membuat commit.'));
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleConfirmDiscard = async () => {
+    if (!pendingDiscard) return;
+    const target = pendingDiscard;
+    setPendingDiscard(null);
+    await runGitAction(async () => {
+      await gitDiscardFile(target.path, target.untracked);
+      await onFilesModified([target.path]);
+      if (activeDiff?.path === target.path) {
+        setActiveDiff(null);
+      }
+    }, true);
+  };
+
+  const renderChangeRow = (item: GitFileChange) => {
+    const badge = formatStatusBadge(item);
+    const fileName = item.path.split('/').pop() ?? item.path;
+    const isDiffSelected =
+      activeDiff?.path === item.path && activeDiff.staged === item.staged;
+    const isDeleted = badge.label === 'D';
+
+    return (
+      <div
+        key={`${item.staged ? 'staged' : 'unstaged'}:${item.indexStatus}:${item.worktreeStatus}:${item.path}`}
+        className={`git-change-row ${isDiffSelected ? 'is-selected' : ''}`}
+      >
+        <button
+          type="button"
+          className="git-change-main"
+          onClick={() => void handleOpenDiff(item)}
+          title={`${item.path} (Klik untuk lihat Diff)`}
+        >
+          <GruvboxFileIcon fileName={fileName} size={14} />
+          <span className="tree-label">{item.path}</span>
+        </button>
+
+        <div className="git-change-actions">
+          {!isDeleted ? (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => onSelectFile(item.path)}
+              aria-label={`Buka ${fileName}`}
+              title="Buka Berkas di Editor"
+            >
+              <FileCode size={13} />
+            </button>
+          ) : null}
+
+          {item.staged ? (
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={busy}
+              onClick={() =>
+                void runGitAction(async () => {
+                  await gitUnstageFile(item.path);
+                  if (activeDiff?.path === item.path) setActiveDiff(null);
+                })
+              }
+              aria-label={`Unstage ${fileName}`}
+              title="Unstage Changes"
+            >
+              <Minus size={13} />
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={busy}
+                onClick={() => setPendingDiscard(item)}
+                aria-label={`Discard ${fileName}`}
+                title="Discard Changes"
+              >
+                <Undo2 size={13} />
+              </button>
+
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={busy}
+                onClick={() =>
+                  void runGitAction(async () => {
+                    await gitStageFile(item.path);
+                    if (activeDiff?.path === item.path) setActiveDiff(null);
+                  })
+                }
+                aria-label={`Stage ${fileName}`}
+                title="Stage Changes"
+              >
+                <Plus size={13} />
+              </button>
+            </>
+          )}
+
+          <span className={`git-status-badge ${badge.tone}`}>{badge.label}</span>
+        </div>
+      </div>
+    );
+  };
+
+  const activeMessage = feedback ?? errorMessage;
+
+  return (
+    <aside className="sidebar" aria-label="Source Control">
+      <div className="sidebar-header">
+        <span>Source Control</span>
+        {workspace && status?.isRepo ? (
+          <div className="sidebar-header-actions">
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={busy}
+              onClick={() => void onRefreshStatus()}
+              aria-label="Segarkan Status Git"
+              title="Segarkan Status Git"
+            >
+              <RefreshCw size={13} />
+            </button>
+          </div>
+        ) : null}
+      </div>
+
+      {!workspace ? (
+        <div className="sidebar-content">
+          <div className="rh-card">
+            <div className="card-subtitle">Workspace</div>
+            <span>Buka folder proyek untuk mengelola repositori Git.</span>
+            <button
+              type="button"
+              className="primary-action-btn"
+              onClick={onOpenWorkspace}
+            >
+              <FolderOpen size={14} />
+              <span>Buka Folder Proyek</span>
+            </button>
+          </div>
+        </div>
+      ) : status && !status.isRepo ? (
+        <div className="sidebar-content">
+          <div className="rh-card">
+            <div className="card-subtitle">Repositori Git</div>
+            <span>Folder workspace ini belum memiliki repositori Git.</span>
+            <button
+              type="button"
+              className="primary-action-btn"
+              disabled={busy}
+              onClick={() => void runGitAction(() => gitInitRepo(), true)}
+            >
+              <GitBranch size={14} />
+              <span>Inisialisasi Repositori</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="git-branch-bar">
+            <span className="git-branch-label">
+              <GitBranch size={14} />
+              <span>{status ? status.branch : 'Memuat...'}</span>
+            </span>
+          </div>
+
+          <div className="git-commit-box">
+            <input
+              type="text"
+              className="git-commit-input"
+              value={commitMessage}
+              placeholder="Pesan commit (Ctrl+Enter)..."
+              aria-label="Pesan commit"
+              onChange={(event) => setCommitMessage(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.ctrlKey && event.key === 'Enter') {
+                  event.preventDefault();
+                  void handleCommit();
+                }
+              }}
+            />
+
+            <button
+              type="button"
+              className="primary-action-btn"
+              disabled={
+                busy ||
+                !commitMessage.trim() ||
+                !status ||
+                status.staged.length === 0
+              }
+              onClick={() => void handleCommit()}
+            >
+              <Check size={14} />
+              <span>Commit ({status ? status.staged.length : 0})</span>
+            </button>
+          </div>
+
+          {pendingDiscard ? (
+            <div className="sidebar-notice" role="alert">
+              <span>
+                Batalkan perubahan pada <strong>{pendingDiscard.path}</strong>?
+              </span>
+              <div className="sidebar-notice-actions">
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => setPendingDiscard(null)}
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  className="danger-btn"
+                  onClick={() => void handleConfirmDiscard()}
+                >
+                  Discard
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {activeMessage ? (
+            <div className="sidebar-notice" role="status">
+              <span>{activeMessage}</span>
+              {feedback ? (
+                <div className="sidebar-notice-actions">
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() => setFeedback(null)}
+                  >
+                    Tutup
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {status?.truncated ? (
+            <div className="sidebar-empty-hint">
+              Daftar perubahan dibatasi hingga 1000 entri pertama.
+            </div>
+          ) : null}
+
+          <div className="sidebar-content">
+            <div className="git-group-header">
+              <span>Staged Changes ({status ? status.staged.length : 0})</span>
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={busy || !status || status.staged.length === 0}
+                onClick={() =>
+                  void runGitAction(async () => {
+                    await gitUnstageAll();
+                    setActiveDiff(null);
+                  })
+                }
+                aria-label="Unstage All Changes"
+                title="Unstage Semua Perubahan"
+              >
+                <Minus size={13} />
+              </button>
+            </div>
+
+            {status?.staged.map(renderChangeRow)}
+
+            <div className="git-group-header">
+              <span>Changes ({status ? status.unstaged.length : 0})</span>
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={busy || !status || status.unstaged.length === 0}
+                onClick={() =>
+                  void runGitAction(async () => {
+                    await gitStageAll();
+                    setActiveDiff(null);
+                  })
+                }
+                aria-label="Stage All Changes"
+                title="Stage Semua Perubahan"
+              >
+                <Plus size={13} />
+              </button>
+            </div>
+
+            {status?.unstaged.map(renderChangeRow)}
+
+            {status &&
+            status.staged.length === 0 &&
+            status.unstaged.length === 0 ? (
+              <div className="sidebar-empty-hint">
+                Working tree bersih. Tidak ada perubahan tertunda.
+              </div>
+            ) : null}
+          </div>
+
+          {activeDiff ? (
+            <div className="git-diff-drawer">
+              <div className="git-diff-header">
+                <span className="tree-label">
+                  Diff: {activeDiff.path}{' '}
+                  {activeDiff.staged ? '(Staged)' : '(Working Tree)'}
+                </span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setActiveDiff(null)}
+                  aria-label="Tutup Diff"
+                  title="Tutup Diff"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+              <div className="git-diff-body">
+                {activeDiff.content.split('\n').map((line, idx) => {
+                  let tone = '';
+                  if (line.startsWith('+') && !line.startsWith('+++')) {
+                    tone = 'is-add';
+                  } else if (line.startsWith('-') && !line.startsWith('---')) {
+                    tone = 'is-del';
+                  } else if (line.startsWith('@@')) {
+                    tone = 'is-hunk';
+                  }
+                  return (
+                    <div
+                      key={`${idx}:${line.slice(0, 12)}`}
+                      className={`git-diff-line ${tone}`}
+                    >
+                      {line || ' '}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+        </>
+      )}
+    </aside>
+  );
+}
