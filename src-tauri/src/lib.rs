@@ -1,7 +1,9 @@
 mod git;
 mod lsp;
 mod pty;
+mod recent_projects;
 mod search;
+mod session;
 mod settings;
 mod tree_sitter_outline;
 mod watcher;
@@ -16,16 +18,20 @@ use lsp::{
     lsp_hover, lsp_stop_all,
 };
 use pty::{kill_pty_session, resize_pty, spawn_pty, write_pty};
+use recent_projects::{
+    clear_recent_projects, get_recent_projects, record_active_workspace, remove_recent_project,
+};
 use search::{replace_in_workspace, search_in_workspace};
 use serde::Serialize;
+use session::{load_workspace_session, save_workspace_session};
 use settings::{get_settings, save_settings};
 use std::env;
 use tauri::Manager;
 use tree_sitter_outline::{close_document_outline, parse_document_outline};
 use workspace::{
     close_workspace, copy_entry, create_directory, create_file, delete_entry, list_directory_tree,
-    open_containing_folder, open_workspace_folder, read_file_content, rename_entry,
-    write_file_content, AppState, CommandError,
+    open_containing_folder, open_recent_project, open_workspace_folder, pick_save_as_path,
+    read_file_content, rename_entry, save_file_as, write_file_content, AppState, CommandError,
 };
 
 #[derive(Debug, Serialize)]
@@ -70,10 +76,19 @@ pub fn run() {
             get_settings,
             save_settings,
             open_workspace_folder,
+            open_recent_project,
             close_workspace,
+            get_recent_projects,
+            record_active_workspace,
+            remove_recent_project,
+            clear_recent_projects,
+            load_workspace_session,
+            save_workspace_session,
             list_directory_tree,
             read_file_content,
             write_file_content,
+            pick_save_as_path,
+            save_file_as,
             create_file,
             create_directory,
             rename_entry,

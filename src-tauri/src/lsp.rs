@@ -858,13 +858,8 @@ fn detect_lsp_target(relative_path: &str) -> Option<(LspServerKind, &'static str
         .and_then(|value| value.to_str())
         .map(|value| value.to_ascii_lowercase());
 
-    if let Some(name) = file_name.as_deref() {
-        match name {
-            ".bashrc" | ".bash_profile" | ".zshrc" | ".profile" => {
-                return Some((LspServerKind::Bash, "shellscript"));
-            }
-            _ => {}
-        }
+    if let Some(".bashrc" | ".bash_profile" | ".zshrc" | ".profile") = file_name.as_deref() {
+        return Some((LspServerKind::Bash, "shellscript"));
     }
 
     let ext = path

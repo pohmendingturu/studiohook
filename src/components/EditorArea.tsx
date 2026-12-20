@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   acceptCompletion,
   autocompletion,
@@ -34,6 +34,7 @@ import {
   StateEffect,
   StateField,
   Text,
+  Transaction,
 } from '@codemirror/state';
 import {
   EditorView,
@@ -54,6 +55,8 @@ import {
   LspDiagnosticItem,
   lspHover,
   TextEditDelta,
+  WorkspaceSession,
+  WorkspaceSessionTab,
 } from '../lib/ipc';
 import { GruvboxFileIcon } from './GruvboxFileIcon';
 import { SaveMode } from './SideBar';
@@ -103,6 +106,22 @@ interface EditorAreaProps {
   symbols: DocumentSymbolNode[];
   jumpTarget: EditorJumpTarget | null;
   actionRequest?: EditorActionRequest | null;
+  editorNotice: { id: number; message: string } | null;
+  pathMigrations: {
+    migrations: Array<{
+      fromPath: string;
+      toPath: string;
+      savedContent?: string;
+    }>;
+    nonce: number;
+  } | null;
+  sessionRestore: {
+    workspacePath: string;
+    session: WorkspaceSession;
+    nonce: number;
+  } | null;
+  onSessionPositionsChange: (positions: WorkspaceSessionTab[]) => void;
+  onDismissEditorNotice: (id: number) => void;
   onSelectTab: (path: string) => void;
   onCloseTab: (path: string) => void;
   onCloseOtherTabs: (keepPath: string) => void;
@@ -603,6 +622,11 @@ export function EditorArea({
   symbols,
   jumpTarget,
   actionRequest,
+  editorNotice,
+  pathMigrations,
+  sessionRestore,
+  onSessionPositionsChange,
+  onDismissEditorNotice,
   onSelectTab,
   onCloseTab,
   onCloseOtherTabs,
@@ -626,16 +650,29 @@ export function EditorArea({
   const editorSettingsCompartmentRef = useRef(new Compartment());
   const docStatesRef = useRef(new Map<string, EditorState>());
   const savedContentsRef = useRef(new Map<string, string>());
+  const scrollTopsRef = useRef(new Map<string, number>());
+  const tabsRef = useRef(tabs);
   const activePathRef = useRef<string | null>(activeTabPath);
+  const lastViewPathRef = useRef<string | null>(activeTabPath);
+  const editorWorkspacePathRef = useRef(workspacePath);
+  const restoreScrollTopsRef = useRef(new Map<string, number>());
+  const restoreScrollInteractedRef = useRef(new Set<string>());
+  const restoreScrollFrameRef = useRef<number | null>(null);
+  const expectedRestoreScrollTopRef = useRef<number | null>(null);
+  const applyingRestoreScrollRef = useRef(false);
+  const restoringSessionRef = useRef(false);
   const handledJumpNonceRef = useRef<number | null>(null);
   const handledActionIdRef = useRef<number | null>(null);
   const languageLoadSeqRef = useRef(0);
+  const handledPathMigrationRef = useRef<number | null>(null);
+  const handledSessionRestoreRef = useRef<number | null>(null);
   const callbacksRef = useRef({
     onDirtyChange,
     onDocumentChange,
     onSaveTab,
     onCursorChange,
     onJumpToLocation,
+    onSessionPositionsChange,
   });
 
   callbacksRef.current = {
@@ -644,10 +681,76 @@ export function EditorArea({
     onSaveTab,
     onCursorChange,
     onJumpToLocation,
+    onSessionPositionsChange,
   };
   activePathRef.current = activeTabPath;
+  tabsRef.current = tabs;
 
   const activeTab = tabs.find((tab) => tab.path === activeTabPath) ?? null;
+
+  useLayoutEffect(() => {
+    if (
+      !pathMigrations ||
+      handledPathMigrationRef.current === pathMigrations.nonce
+    ) {
+      return;
+    }
+    handledPathMigrationRef.current = pathMigrations.nonce;
+    for (const migration of pathMigrations.migrations) {
+      if (migration.fromPath === migration.toPath) continue;
+      const savedState = docStatesRef.current.get(migration.fromPath);
+      if (savedState) docStatesRef.current.set(migration.toPath, savedState);
+      docStatesRef.current.delete(migration.fromPath);
+      const savedContent = savedContentsRef.current.get(migration.fromPath);
+      savedContentsRef.current.delete(migration.fromPath);
+      if (migration.savedContent !== undefined) {
+        savedContentsRef.current.set(migration.toPath, migration.savedContent);
+      } else if (savedContent !== undefined) {
+        savedContentsRef.current.set(migration.toPath, savedContent);
+      }
+      const scrollTop = scrollTopsRef.current.get(migration.fromPath);
+      scrollTopsRef.current.delete(migration.fromPath);
+      if (scrollTop !== undefined) scrollTopsRef.current.set(migration.toPath, scrollTop);
+    }
+  }, [pathMigrations]);
+
+  const emitSessionPositions = () => {
+    if (restoringSessionRef.current) return;
+    const positions = tabsRef.current.map((tab) => {
+      const state = docStatesRef.current.get(tab.path);
+      if (state) {
+        const lineInfo = state.doc.lineAt(state.selection.main.head);
+        return {
+          path: tab.path,
+          line: lineInfo.number,
+          column: state.selection.main.head - lineInfo.from + 1,
+          scrollTop: scrollTopsRef.current.get(tab.path) ?? 0,
+        };
+      }
+      return {
+        path: tab.path,
+        line: 1,
+        column: 1,
+        scrollTop: scrollTopsRef.current.get(tab.path) ?? 0,
+      };
+    });
+    callbacksRef.current.onSessionPositionsChange(positions);
+  };
+
+  const editorNoticeBanner = editorNotice ? (
+    <section className="editor-notice-banner" role="alert" aria-live="assertive">
+      <span>{editorNotice.message}</span>
+      <button
+        type="button"
+        className="editor-notice-dismiss"
+        onClick={() => onDismissEditorNotice(editorNotice.id)}
+        aria-label="Tutup pesan editor"
+        title="Tutup pesan"
+      >
+        <X size={15} />
+      </button>
+    </section>
+  ) : null;
 
   const buildLspExtensions = (): Extension[] => {
     const htmlEmmetCompletionSource = (
@@ -693,7 +796,7 @@ export function EditorArea({
 
       try {
         const items = await lspCompletion(path, line, column);
-        if (items.length === 0) return null;
+        if (activePathRef.current !== path || items.length === 0) return null;
 
         const options: Completion[] = items.map((item) => ({
           label: item.label,
@@ -763,7 +866,13 @@ export function EditorArea({
 
       try {
         const result = await lspHover(path, line, column);
-        if (!result || !result.contents.trim()) return null;
+        if (
+          activePathRef.current !== path ||
+          !result ||
+          !result.contents.trim()
+        ) {
+          return null;
+        }
 
         return {
           pos,
@@ -795,6 +904,7 @@ export function EditorArea({
 
         void lspDefinition(path, line, column)
           .then((locations) => {
+            if (activePathRef.current !== path) return;
             const first = locations[0];
             if (first) {
               callbacksRef.current.onJumpToLocation(
@@ -869,10 +979,24 @@ export function EditorArea({
         const column = head - lineInfo.from + 1;
         setCurrentLine(line);
         callbacksRef.current.onCursorChange(line, column);
+        emitSessionPositions();
       }
     });
 
   useEffect(() => {
+    if (editorWorkspacePathRef.current !== workspacePath) {
+      editorWorkspacePathRef.current = workspacePath;
+      docStatesRef.current.clear();
+      savedContentsRef.current.clear();
+      scrollTopsRef.current.clear();
+      restoreScrollTopsRef.current.clear();
+      restoreScrollInteractedRef.current.clear();
+      lastViewPathRef.current = null;
+      if (restoreScrollFrameRef.current !== null) {
+        window.cancelAnimationFrame(restoreScrollFrameRef.current);
+        restoreScrollFrameRef.current = null;
+      }
+    }
     const openPaths = new Set(tabs.map((tab) => tab.path));
     for (const key of docStatesRef.current.keys()) {
       if (!openPaths.has(key)) {
@@ -887,7 +1011,7 @@ export function EditorArea({
         savedContentsRef.current.set(tab.path, tab.content);
       }
     }
-  }, [tabs]);
+  }, [tabs, workspacePath]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -963,6 +1087,77 @@ export function EditorArea({
   }, [activeTab === null]);
 
   useEffect(() => {
+    if (
+      !sessionRestore ||
+      sessionRestore.workspacePath !== workspacePath ||
+      handledSessionRestoreRef.current === sessionRestore.nonce
+    ) {
+      return;
+    }
+
+    handledSessionRestoreRef.current = sessionRestore.nonce;
+    restoringSessionRef.current = true;
+    restoreScrollTopsRef.current.clear();
+    restoreScrollInteractedRef.current.clear();
+
+    for (const tab of tabs) {
+      const savedPosition = sessionRestore.session.tabs.find(
+        (candidate) => candidate.path === tab.path,
+      );
+      if (!savedPosition) continue;
+
+      const { extension } = resolveInitialLanguageExtension(tab.name);
+      const currentState = docStatesRef.current.get(tab.path);
+      const baseState =
+        currentState ??
+        EditorState.create({
+          doc: tab.content,
+          extensions: [
+            basicSetup,
+            lintGutter(),
+            ...buildLspExtensions(),
+            languageCompartmentRef.current.of(extension),
+            themeCompartmentRef.current.of(getThemeExtension(themePreference)),
+            editorSettingsCompartmentRef.current.of(
+              getEditorSettingsExtension(editorSettings),
+            ),
+            buildUpdateListener(),
+          ],
+        });
+      const line = Math.min(
+        Math.max(1, Math.trunc(savedPosition.line)),
+        baseState.doc.lines,
+      );
+      const lineInfo = baseState.doc.line(line);
+      const column = Math.min(
+        Math.max(1, Math.trunc(savedPosition.column)),
+        lineInfo.length + 1,
+      );
+      const restoredState = baseState.update({
+        selection: EditorSelection.cursor(lineInfo.from + column - 1),
+        annotations: Transaction.addToHistory.of(false),
+      }).state;
+      docStatesRef.current.set(tab.path, restoredState);
+      savedContentsRef.current.set(tab.path, tab.content);
+      const scrollTop = Math.min(
+        Math.max(0, Math.trunc(savedPosition.scrollTop)),
+        10_000_000,
+      );
+      scrollTopsRef.current.set(tab.path, scrollTop);
+      restoreScrollTopsRef.current.set(tab.path, scrollTop);
+    }
+
+    restoringSessionRef.current = false;
+    emitSessionPositions();
+  }, [
+    editorSettings,
+    sessionRestore,
+    tabs,
+    themePreference,
+    workspacePath,
+  ]);
+
+  useEffect(() => {
     const view = viewRef.current;
     if (!view || !activeTab) return;
 
@@ -973,6 +1168,11 @@ export function EditorArea({
     const editorSettingsCompartment = editorSettingsCompartmentRef.current;
     const { extension: initialLanguageExt, pendingDescription } =
       resolveInitialLanguageExtension(targetName);
+
+    const previousPath = lastViewPathRef.current;
+    if (previousPath && previousPath !== targetPath) {
+      scrollTopsRef.current.set(previousPath, view.scrollDOM.scrollTop);
+    }
 
     let nextState = docStatesRef.current.get(targetPath);
     if (!nextState) {
@@ -995,6 +1195,7 @@ export function EditorArea({
     }
 
     view.setState(nextState);
+    lastViewPathRef.current = targetPath;
     view.dispatch({
       effects: [
         languageCompartment.reconfigure(initialLanguageExt),
@@ -1009,6 +1210,7 @@ export function EditorArea({
     const lineInfo = view.state.doc.lineAt(head);
     setCurrentLine(lineInfo.number);
     callbacksRef.current.onCursorChange(lineInfo.number, head - lineInfo.from + 1);
+    emitSessionPositions();
     setMinimapLines(view.state.doc.toString().split('\n').slice(0, 90));
     view.focus();
 
@@ -1041,6 +1243,86 @@ export function EditorArea({
       cancelled = true;
     };
   }, [activeTab?.path]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    const path = activeTab?.path;
+    if (!view || !path) return;
+
+    const markUserInteraction = () => {
+      if (!restoreScrollTopsRef.current.has(path)) return;
+      restoreScrollInteractedRef.current.add(path);
+      restoreScrollTopsRef.current.delete(path);
+      if (restoreScrollFrameRef.current !== null) {
+        window.cancelAnimationFrame(restoreScrollFrameRef.current);
+        restoreScrollFrameRef.current = null;
+      }
+    };
+    const handleScroll = () => {
+      if (restoreScrollTopsRef.current.has(path) && !applyingRestoreScrollRef.current) {
+        return;
+      }
+      if (
+        expectedRestoreScrollTopRef.current !== null &&
+        Math.abs(view.scrollDOM.scrollTop - expectedRestoreScrollTopRef.current) < 1
+      ) {
+        expectedRestoreScrollTopRef.current = null;
+      }
+      scrollTopsRef.current.set(path, view.scrollDOM.scrollTop);
+      emitSessionPositions();
+    };
+    const scroller = view.scrollDOM;
+    scroller.addEventListener('scroll', handleScroll, { passive: true });
+    scroller.addEventListener('wheel', markUserInteraction, { passive: true });
+    scroller.addEventListener('pointerdown', markUserInteraction, { passive: true });
+    scroller.addEventListener('touchstart', markUserInteraction, { passive: true });
+    scroller.addEventListener('keydown', markUserInteraction);
+
+    return () => {
+      scroller.removeEventListener('scroll', handleScroll);
+      scroller.removeEventListener('wheel', markUserInteraction);
+      scroller.removeEventListener('pointerdown', markUserInteraction);
+      scroller.removeEventListener('touchstart', markUserInteraction);
+      scroller.removeEventListener('keydown', markUserInteraction);
+    };
+  }, [activeTab?.path]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    const path = activeTab?.path;
+    const requestedScrollTop = path ? restoreScrollTopsRef.current.get(path) : undefined;
+    if (!view || !path || requestedScrollTop === undefined) return;
+
+    const requestedFrame = window.requestAnimationFrame(() => {
+      if (
+        restoreScrollInteractedRef.current.has(path) ||
+        viewRef.current !== view ||
+        activePathRef.current !== path
+      ) {
+        restoreScrollTopsRef.current.delete(path);
+        restoreScrollFrameRef.current = null;
+        return;
+      }
+      const maxScrollTop = Math.max(0, view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight);
+      const nextScrollTop = Math.min(requestedScrollTop, maxScrollTop);
+      expectedRestoreScrollTopRef.current = nextScrollTop;
+      applyingRestoreScrollRef.current = true;
+      view.scrollDOM.scrollTop = nextScrollTop;
+      scrollTopsRef.current.set(path, nextScrollTop);
+      applyingRestoreScrollRef.current = false;
+      restoreScrollTopsRef.current.delete(path);
+      restoreScrollFrameRef.current = null;
+      emitSessionPositions();
+    });
+    restoreScrollFrameRef.current = requestedFrame;
+
+    return () => {
+      window.cancelAnimationFrame(requestedFrame);
+      if (restoreScrollFrameRef.current === requestedFrame) {
+        restoreScrollFrameRef.current = null;
+      }
+    };
+  }, [activeTab?.path, sessionRestore?.nonce]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -1154,7 +1436,6 @@ export function EditorArea({
         if (!activeTabPath || !viewRef.current) return;
         event.preventDefault();
         const latestText = viewRef.current.state.doc.toString();
-        savedContentsRef.current.set(activeTabPath, latestText);
         callbacksRef.current.onSaveTab(activeTabPath, latestText);
         return;
       }
@@ -1286,6 +1567,7 @@ export function EditorArea({
   if (!activeTab) {
     return (
       <main className="editor-area">
+        {editorNoticeBanner}
         <div className="editor-welcome">
           <div className="rh-card welcome-card">
             <div className="welcome-card-title">StudioHook</div>
@@ -1309,7 +1591,7 @@ export function EditorArea({
               </div>
               <div className="shortcut-row">
                 <span>Command Palette</span>
-                <span className="shortcut-hint">Ctrl+Shift+P</span>
+                <span className="shortcut-hint">F1 / Ctrl+Shift+P</span>
               </div>
             </div>
 
@@ -1425,7 +1707,6 @@ export function EditorArea({
               onClick={() => {
                 if (!viewRef.current) return;
                 const latestText = viewRef.current.state.doc.toString();
-                savedContentsRef.current.set(activeTab.path, latestText);
                 onSaveTab(activeTab.path, latestText);
               }}
               aria-label="Simpan berkas"
@@ -1441,6 +1722,8 @@ export function EditorArea({
           ) : null}
         </div>
       </div>
+
+      {editorNoticeBanner}
 
       {conflict ? (
         <section
@@ -1674,7 +1957,6 @@ export function EditorArea({
                   setContextMenu(null);
                   if (!viewRef.current) return;
                   const latestText = viewRef.current.state.doc.toString();
-                  savedContentsRef.current.set(activeTab.path, latestText);
                   onSaveTab(activeTab.path, latestText);
                 }}
               >

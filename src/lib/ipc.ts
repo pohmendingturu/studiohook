@@ -59,6 +59,11 @@ export interface WorkspaceRoot {
   path: string;
 }
 
+export interface RecentProject {
+  name: string;
+  path: string;
+}
+
 export interface FileNode {
   name: string;
   path: string;
@@ -72,6 +77,29 @@ export interface FileDocument {
   name: string;
   language: string;
   content: string;
+}
+
+export interface SaveAsSelection {
+  path: string;
+  workspacePath: string;
+}
+
+export interface SavedFile {
+  path: string;
+  name: string;
+  language: string;
+}
+
+export interface WorkspaceSessionTab {
+  path: string;
+  line: number;
+  column: number;
+  scrollTop: number;
+}
+
+export interface WorkspaceSession {
+  tabs: WorkspaceSessionTab[];
+  activeTabPath: string | null;
 }
 
 export interface TextEditDelta {
@@ -317,11 +345,60 @@ export async function onWindowResized(callback: () => void): Promise<() => void>
   });
 }
 
+export async function onWindowCloseRequested(
+  callback: (event: { preventDefault: () => void }) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return getCurrentWindow().onCloseRequested(callback);
+}
+
+export async function loadWorkspaceSession(): Promise<WorkspaceSession | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<WorkspaceSession | null>('load_workspace_session');
+}
+
+export async function saveWorkspaceSession(session: WorkspaceSession): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('save_workspace_session', { session });
+}
+
 export async function openWorkspaceFolder(): Promise<WorkspaceRoot | null> {
   if (!isTauriRuntime()) {
     return null;
   }
   return invoke<WorkspaceRoot | null>('open_workspace_folder');
+}
+
+export async function getRecentProjects(): Promise<RecentProject[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<RecentProject[]>('get_recent_projects');
+}
+
+export async function openRecentProject(projectPath: string): Promise<WorkspaceRoot> {
+  if (!isTauriRuntime()) {
+    throw {
+      code: 'WEB_PREVIEW',
+      message: 'Jalankan dengan npm run tauri dev untuk membuka proyek lokal.',
+    } satisfies CommandError;
+  }
+  return invoke<WorkspaceRoot>('open_recent_project', { projectPath });
+}
+
+export async function recordActiveWorkspace(): Promise<RecentProject[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<RecentProject[]>('record_active_workspace');
+}
+
+export async function removeRecentProject(
+  projectPath: string,
+): Promise<RecentProject[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<RecentProject[]>('remove_recent_project', { projectPath });
+}
+
+export async function clearRecentProjects(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('clear_recent_projects');
 }
 
 export async function listDirectoryTree(rootPath: string): Promise<FileNode[]> {
@@ -349,6 +426,30 @@ export async function writeFileContent(
     return;
   }
   await invoke<void>('write_file_content', { filePath, content });
+}
+
+export async function pickSaveAsPath(
+  defaultName?: string,
+): Promise<SaveAsSelection | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<SaveAsSelection | null>('pick_save_as_path', { defaultName });
+}
+
+export async function saveFileAs(
+  selection: SaveAsSelection,
+  content: string,
+): Promise<SavedFile> {
+  if (!isTauriRuntime()) {
+    throw {
+      code: 'WEB_PREVIEW',
+      message: 'Jalankan dengan npm run tauri dev untuk menyimpan berkas lokal.',
+    } satisfies CommandError;
+  }
+  return invoke<SavedFile>('save_file_as', {
+    workspacePath: selection.workspacePath,
+    filePath: selection.path,
+    content,
+  });
 }
 
 export async function createFile(filePath: string): Promise<FileDocument> {

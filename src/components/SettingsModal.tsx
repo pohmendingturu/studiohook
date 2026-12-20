@@ -1,0 +1,369 @@
+import { useEffect, useRef, useState } from 'react';
+import { X } from 'lucide-react';
+import { AppSettings } from '../lib/ipc';
+import type { SaveMode } from './SideBar';
+
+interface SettingsModalProps {
+  settings: AppSettings;
+  saveMode: SaveMode;
+  onChangeSaveMode: (mode: SaveMode) => void;
+  onSaveSettings: (settings: AppSettings) => Promise<void>;
+  onClose: () => void;
+}
+
+function getErrorMessage(error: unknown): string {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'message' in error &&
+    typeof error.message === 'string'
+  ) {
+    return error.message;
+  }
+  return 'Pengaturan gagal disimpan.';
+}
+
+export function SettingsModal({
+  settings,
+  saveMode,
+  onChangeSaveMode,
+  onSaveSettings,
+  onClose,
+}: SettingsModalProps) {
+  const [draft, setDraft] = useState<AppSettings>(settings);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
+
+  useEffect(() => {
+    const previouslyFocused = document.activeElement;
+    closeButtonRef.current?.focus();
+    return () => {
+      if (previouslyFocused instanceof HTMLElement && previouslyFocused.isConnected) {
+        previouslyFocused.focus();
+      }
+    };
+  }, []);
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+      return;
+    }
+
+    if (event.key !== 'Tab') return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const focusableElements = dialog.querySelectorAll<HTMLElement>(
+      'button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])',
+    );
+    const first = focusableElements.item(0);
+    const last = focusableElements.item(focusableElements.length - 1);
+    if (!first || !last) {
+      event.preventDefault();
+      dialog.focus();
+      return;
+    }
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
+  const handleSave = async () => {
+    setStatusMessage(null);
+    setErrorMessage(null);
+    try {
+      await onSaveSettings(draft);
+      setStatusMessage('Pengaturan diterapkan.');
+    } catch (error: unknown) {
+      setErrorMessage(getErrorMessage(error));
+    }
+  };
+
+  const updateTheme = (theme: string) => {
+    if (theme !== 'gruvbox-medium' && theme !== 'gruvbox-hard') return;
+    setDraft((current) => ({ ...current, theme }));
+  };
+
+  const updateShell = (shell: string) => {
+    if (
+      shell !== 'default' &&
+      shell !== 'bash' &&
+      shell !== 'zsh' &&
+      shell !== 'fish' &&
+      shell !== 'sh'
+    ) {
+      return;
+    }
+    setDraft((current) => ({
+      ...current,
+      terminal: { ...current.terminal, shell },
+    }));
+  };
+
+  return (
+    <div
+      className="settings-modal-backdrop"
+      role="presentation"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <section
+        ref={dialogRef}
+        className="settings-modal-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-modal-title"
+        tabIndex={-1}
+        onKeyDown={handleKeyDown}
+      >
+        <header className="settings-modal-header">
+          <div>
+            <div className="settings-modal-eyebrow">Preferences</div>
+            <h2 id="settings-modal-title">Settings</h2>
+          </div>
+          <button
+            ref={closeButtonRef}
+            type="button"
+            className="icon-btn"
+            onClick={onClose}
+            aria-label="Tutup Pengaturan"
+            title="Tutup Pengaturan"
+          >
+            <X size={18} />
+          </button>
+        </header>
+
+        <div className="settings-modal-content">
+          <section className="settings-modal-section">
+            <h3>Tampilan dan Penyimpanan</h3>
+            <label className="settings-modal-field">
+              <span>Tema warna</span>
+              <select
+                aria-label="Tema warna"
+                value={draft.theme}
+                onChange={(event) => updateTheme(event.currentTarget.value)}
+              >
+                <option value="gruvbox-medium">Gruvbox Medium</option>
+                <option value="gruvbox-hard">Gruvbox Hard</option>
+              </select>
+            </label>
+            <div className="settings-modal-field settings-modal-save-mode">
+              <span>Mode Simpan Berkas</span>
+              <div
+                className="save-mode-control"
+                role="radiogroup"
+                aria-label="Mode Simpan Berkas"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={saveMode === 'manual'}
+                  className={`save-mode-option ${saveMode === 'manual' ? 'is-active' : ''}`}
+                  onClick={() => onChangeSaveMode('manual')}
+                >
+                  Save Manual
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={saveMode === 'afterDelay'}
+                  className={`save-mode-option ${saveMode === 'afterDelay' ? 'is-active' : ''}`}
+                  onClick={() => onChangeSaveMode('afterDelay')}
+                >
+                  Auto Save
+                </button>
+              </div>
+            </div>
+            <p className="settings-modal-help">
+              {saveMode === 'afterDelay'
+                ? 'Menyimpan otomatis 800 ms setelah berhenti mengetik.'
+                : 'Menyimpan hanya saat menekan Ctrl+S atau tombol Simpan.'}
+            </p>
+          </section>
+
+          <section className="settings-modal-section">
+            <h3>Editor</h3>
+            <label className="settings-modal-field">
+              <span>Ukuran font (13–28 px)</span>
+              <input
+                type="number"
+                min={13}
+                max={28}
+                step={0.5}
+                value={draft.editor.fontSize}
+                aria-label="Ukuran font editor"
+                onChange={(event) => {
+                  const fontSize = Number(event.currentTarget.value);
+                  setDraft((current) => ({
+                    ...current,
+                    editor: { ...current.editor, fontSize },
+                  }));
+                }}
+              />
+            </label>
+            <label className="settings-modal-field">
+              <span>Keluarga font</span>
+              <input
+                type="text"
+                maxLength={64}
+                value={draft.editor.fontFamily}
+                aria-label="Keluarga font editor"
+                onChange={(event) => {
+                  const fontFamily = event.currentTarget.value;
+                  setDraft((current) => ({
+                    ...current,
+                    editor: { ...current.editor, fontFamily },
+                  }));
+                }}
+              />
+            </label>
+            <label className="settings-modal-check">
+              <input
+                type="checkbox"
+                checked={draft.editor.ligatures}
+                onChange={(event) => {
+                  const ligatures = event.currentTarget.checked;
+                  setDraft((current) => ({
+                    ...current,
+                    editor: { ...current.editor, ligatures },
+                  }));
+                }}
+              />
+              <span>Ligatur</span>
+            </label>
+            <label className="settings-modal-field">
+              <span>Ukuran tab</span>
+              <select
+                aria-label="Ukuran tab editor"
+                value={draft.editor.tabSize}
+                onChange={(event) => {
+                  const tabSize = Number(event.currentTarget.value);
+                  setDraft((current) => ({
+                    ...current,
+                    editor: { ...current.editor, tabSize },
+                  }));
+                }}
+              >
+                {Array.from({ length: 8 }, (_, index) => index + 1).map((size) => (
+                  <option key={size} value={size}>
+                    {size} spasi
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="settings-modal-check">
+              <input
+                type="checkbox"
+                checked={draft.editor.wordWrap}
+                onChange={(event) => {
+                  const wordWrap = event.currentTarget.checked;
+                  setDraft((current) => ({
+                    ...current,
+                    editor: { ...current.editor, wordWrap },
+                  }));
+                }}
+              />
+              <span>Bungkus baris</span>
+            </label>
+          </section>
+
+          <section className="settings-modal-section">
+            <h3>Terminal</h3>
+            <label className="settings-modal-field">
+              <span>Ukuran font (13–28 px)</span>
+              <input
+                type="number"
+                min={13}
+                max={28}
+                step={0.5}
+                value={draft.terminal.fontSize}
+                aria-label="Ukuran font terminal"
+                onChange={(event) => {
+                  const fontSize = Number(event.currentTarget.value);
+                  setDraft((current) => ({
+                    ...current,
+                    terminal: { ...current.terminal, fontSize },
+                  }));
+                }}
+              />
+            </label>
+            <label className="settings-modal-field">
+              <span>Shell</span>
+              <select
+                aria-label="Shell terminal"
+                value={draft.terminal.shell}
+                onChange={(event) => updateShell(event.currentTarget.value)}
+              >
+                <option value="default">Default</option>
+                <option value="bash">Bash</option>
+                <option value="zsh">Zsh</option>
+                <option value="fish">Fish</option>
+                <option value="sh">sh</option>
+              </select>
+            </label>
+            <p className="settings-modal-help">
+              Shell baru digunakan setelah terminal dimulai ulang.
+            </p>
+          </section>
+
+          <section className="settings-modal-section">
+            <h3>Workspace</h3>
+            <label className="settings-modal-check">
+              <input
+                type="checkbox"
+                checked={draft.workspace.restoreLastProject}
+                onChange={(event) => {
+                  const restoreLastProject = event.currentTarget.checked;
+                  setDraft((current) => ({
+                    ...current,
+                    workspace: { ...current.workspace, restoreLastProject },
+                  }));
+                }}
+              />
+              <span>Ingat proyek terakhir</span>
+            </label>
+            <p className="settings-modal-help">
+              Pilihan ini tersimpan untuk penggunaan fitur pemulihan nanti.
+            </p>
+          </section>
+
+          <p className="settings-modal-location">
+            File konfigurasi: <code>~/.config/io.studiohook.ide/settings.json</code>
+          </p>
+        </div>
+
+        <footer className="settings-modal-footer">
+          <div className="settings-modal-feedback" aria-live="polite">
+            {errorMessage ? (
+              <span className="settings-error" role="alert">
+                {errorMessage}
+              </span>
+            ) : statusMessage ? (
+              <span>{statusMessage}</span>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            className="primary-action-btn settings-save-button"
+            onClick={() => void handleSave()}
+          >
+            Simpan Pengaturan
+          </button>
+        </footer>
+      </section>
+    </div>
+  );
+}

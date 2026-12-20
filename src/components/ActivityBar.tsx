@@ -4,6 +4,7 @@ import {
   FolderOpen,
   GitBranch,
   Search,
+  Settings,
   Terminal,
 } from 'lucide-react';
 
@@ -14,10 +15,12 @@ interface ActivityBarProps {
   isSideBarOpen: boolean;
   isBottomPanelOpen: boolean;
   gitChangeCount?: number;
+  isSettingsOpen: boolean;
   onSelectModule: (module: ActivityModule) => void;
   onToggleTerminal: () => void;
   onOpenWorkspace: () => void;
   onOpenCommandPalette: () => void;
+  onOpenSettings: () => void;
 }
 
 export function ActivityBar({
@@ -25,10 +28,12 @@ export function ActivityBar({
   isSideBarOpen,
   isBottomPanelOpen,
   gitChangeCount = 0,
+  isSettingsOpen,
   onSelectModule,
   onToggleTerminal,
   onOpenWorkspace,
   onOpenCommandPalette,
+  onOpenSettings,
 }: ActivityBarProps) {
   const badgeLabel = gitChangeCount > 99 ? '99+' : String(gitChangeCount);
 
@@ -42,7 +47,7 @@ export function ActivityBar({
           }`}
           onClick={() => onSelectModule('explorer')}
           aria-label="Explorer"
-          title="Explorer (Ctrl+B)"
+          title="Explorer (Ctrl+Shift+E; Ctrl+B toggle sidebar)"
         >
           <Files size={21} strokeWidth={1.65} />
         </button>
@@ -85,7 +90,7 @@ export function ActivityBar({
           className={`activity-btn ${isBottomPanelOpen ? 'is-active' : ''}`}
           onClick={onToggleTerminal}
           aria-label="Terminal"
-          title="Terminal (Ctrl+J)"
+          title="Terminal (Ctrl+`)"
         >
           <Terminal size={21} strokeWidth={1.65} />
         </button>
@@ -107,9 +112,18 @@ export function ActivityBar({
           className="profile-ring-btn"
           onClick={onOpenCommandPalette}
           aria-label="Command Palette"
-          title="Command Palette (Ctrl+Shift+P)"
+          title="Command Palette (F1 / Ctrl+Shift+P)"
         >
           <Command size={14} />
+        </button>
+        <button
+          type="button"
+          className={`activity-btn ${isSettingsOpen ? 'is-active' : ''}`}
+          onClick={onOpenSettings}
+          aria-label="Buka Pengaturan"
+          title="Settings (Ctrl+,)"
+        >
+          <Settings size={21} strokeWidth={1.65} />
         </button>
       </div>
     </nav>

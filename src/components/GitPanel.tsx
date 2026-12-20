@@ -255,9 +255,9 @@ export function GitPanel({
   const activeMessage = feedback ?? errorMessage;
 
   return (
-    <aside className="sidebar" aria-label="Source Control">
+    <aside className="sidebar" aria-label="Source Control (Ctrl+Shift+G)">
       <div className="sidebar-header">
-        <span>Source Control</span>
+        <span title="Source Control (Ctrl+Shift+G)">Source Control</span>
         {workspace && status?.isRepo ? (
           <div className="sidebar-header-actions">
             <button
@@ -321,6 +321,7 @@ export function GitPanel({
               value={commitMessage}
               placeholder="Pesan commit (Ctrl+Enter)..."
               aria-label="Pesan commit"
+              title="Buat commit (Ctrl+Enter)"
               onChange={(event) => setCommitMessage(event.target.value)}
               onKeyDown={(event) => {
                 if (event.ctrlKey && event.key === 'Enter') {

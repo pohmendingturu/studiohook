@@ -8,7 +8,6 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import {
-  AppSettings,
   DocumentSymbolNode,
   FileNode,
   WorkspaceRoot,
@@ -34,8 +33,6 @@ interface SideBarProps {
   fileTree: FileNode[];
   activeFilePath: string | null;
   outlineSymbols: DocumentSymbolNode[];
-  saveMode: SaveMode;
-  settings: AppSettings;
   clipboard: ExplorerClipboard | null;
   createRequest: CreateEntryRequest | null;
   focusNonce?: number;
@@ -43,8 +40,6 @@ interface SideBarProps {
   onRefreshTree: () => void;
   onSelectFile: (filePath: string) => void;
   onSelectSymbol: (line: number, column: number) => void;
-  onChangeSaveMode: (mode: SaveMode) => void;
-  onSaveSettings: (settings: AppSettings) => Promise<void>;
   onCreateFile: (relativePath: string) => Promise<void>;
   onCreateDirectory: (relativePath: string) => Promise<void>;
   onRenameEntry: (oldPath: string, newPath: string) => Promise<string>;
@@ -137,8 +132,6 @@ export function SideBar({
   fileTree,
   activeFilePath,
   outlineSymbols,
-  saveMode,
-  settings,
   clipboard,
   createRequest,
   focusNonce = 0,
@@ -146,8 +139,6 @@ export function SideBar({
   onRefreshTree,
   onSelectFile,
   onSelectSymbol,
-  onChangeSaveMode,
-  onSaveSettings,
   onCreateFile,
   onCreateDirectory,
   onRenameEntry,
@@ -163,23 +154,15 @@ export function SideBar({
   });
   const [isRootExpanded, setIsRootExpanded] = useState(true);
   const [isOutlineExpanded, setIsOutlineExpanded] = useState(true);
-  const [isSettingsExpanded, setIsSettingsExpanded] = useState(true);
   const [selectedPath, setSelectedPath] = useState<string | null>(activeFilePath);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [inlineDraft, setInlineDraft] = useState<InlineDraftState | null>(null);
   const [pendingDeleteNode, setPendingDeleteNode] = useState<FileNode | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
-  const [settingsDraft, setSettingsDraft] = useState<AppSettings>(settings);
-  const [settingsMessage, setSettingsMessage] = useState<string | null>(null);
-  const [settingsError, setSettingsError] = useState<string | null>(null);
 
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
   const treeContainerRef = useRef<HTMLDivElement | null>(null);
   const lastCreateRequestIdRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    setSettingsDraft(settings);
-  }, [settings]);
 
   useEffect(() => {
     if (activeFilePath) {
@@ -649,24 +632,6 @@ export function SideBar({
     });
   };
 
-  const handleSaveSettings = async () => {
-    setSettingsError(null);
-    setSettingsMessage(null);
-    try {
-      await onSaveSettings(settingsDraft);
-      setSettingsMessage('Pengaturan diterapkan.');
-    } catch (error: unknown) {
-      const message =
-        typeof error === 'object' &&
-        error !== null &&
-        'message' in error &&
-        typeof error.message === 'string'
-          ? error.message
-          : 'Pengaturan gagal disimpan.';
-      setSettingsError(message);
-    }
-  };
-
   const contextTarget = contextMenu?.target ?? null;
 
   return (
@@ -856,259 +821,6 @@ export function SideBar({
         </div>
       )}
 
-      <div className="sidebar-pane-block">
-        <button
-          type="button"
-          className="sidebar-section-header is-sub-section"
-          onClick={() => setIsSettingsExpanded((prev) => !prev)}
-          aria-expanded={isSettingsExpanded}
-        >
-          <span className="sidebar-section-title">
-            {isSettingsExpanded ? (
-              <ChevronDown size={14} />
-            ) : (
-              <ChevronRight size={14} />
-            )}
-            <span>Settings</span>
-          </span>
-        </button>
-
-        {isSettingsExpanded ? (
-          <div className="sidebar-settings-body">
-            <div className="setting-label">Mode Simpan Berkas</div>
-            <div
-              className="save-mode-control"
-              role="radiogroup"
-              aria-label="Mode Simpan Berkas"
-            >
-              <button
-                type="button"
-                role="radio"
-                aria-checked={saveMode === 'manual'}
-                className={`save-mode-option ${
-                  saveMode === 'manual' ? 'is-active' : ''
-                }`}
-                onClick={() => onChangeSaveMode('manual')}
-              >
-                Save Manual
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={saveMode === 'afterDelay'}
-                className={`save-mode-option ${
-                  saveMode === 'afterDelay' ? 'is-active' : ''
-                }`}
-                onClick={() => onChangeSaveMode('afterDelay')}
-              >
-                Auto Save
-              </button>
-            </div>
-            <div className="setting-help-text">
-              {saveMode === 'afterDelay'
-                ? 'Menyimpan otomatis 800 ms setelah berhenti mengetik.'
-                : 'Menyimpan hanya saat menekan Ctrl+S atau tombol Simpan.'}
-            </div>
-            <div className="settings-group">
-              <div className="settings-group-title">Tampilan</div>
-              <label className="settings-field">
-                <span>Tema</span>
-                <select
-                  aria-label="Tema warna"
-                  value={settingsDraft.theme}
-                  onChange={(event) => {
-                    const theme = event.currentTarget.value;
-                    if (theme === 'gruvbox-medium' || theme === 'gruvbox-hard') {
-                      setSettingsDraft((current) => ({ ...current, theme }));
-                    }
-                  }}
-                >
-                  <option value="gruvbox-medium">Gruvbox Medium</option>
-                  <option value="gruvbox-hard">Gruvbox Hard</option>
-                </select>
-              </label>
-            </div>
-
-            <div className="settings-group">
-              <div className="settings-group-title">Editor</div>
-              <label className="settings-field">
-                <span>Ukuran font (13–28 px)</span>
-                <input
-                  type="number"
-                  min={13}
-                  max={28}
-                  step={0.5}
-                  value={settingsDraft.editor.fontSize}
-                  aria-label="Ukuran font editor"
-                  onChange={(event) => {
-                    const fontSize = Number(event.currentTarget.value);
-                    setSettingsDraft((current) => ({
-                      ...current,
-                      editor: { ...current.editor, fontSize },
-                    }));
-                  }}
-                />
-              </label>
-              <label className="settings-field">
-                <span>Keluarga font</span>
-                <input
-                  type="text"
-                  maxLength={64}
-                  value={settingsDraft.editor.fontFamily}
-                  aria-label="Keluarga font editor"
-                  onChange={(event) => {
-                    const fontFamily = event.currentTarget.value;
-                    setSettingsDraft((current) => ({
-                      ...current,
-                      editor: { ...current.editor, fontFamily },
-                    }));
-                  }}
-                />
-              </label>
-              <label className="settings-check-field">
-                <input
-                  type="checkbox"
-                  checked={settingsDraft.editor.ligatures}
-                  onChange={(event) => {
-                    const ligatures = event.currentTarget.checked;
-                    setSettingsDraft((current) => ({
-                      ...current,
-                      editor: { ...current.editor, ligatures },
-                    }));
-                  }}
-                />
-                <span>Ligatur</span>
-              </label>
-              <label className="settings-field">
-                <span>Ukuran tab</span>
-                <select
-                  aria-label="Ukuran tab editor"
-                  value={settingsDraft.editor.tabSize}
-                  onChange={(event) => {
-                    const tabSize = Number(event.currentTarget.value);
-                    setSettingsDraft((current) => ({
-                      ...current,
-                      editor: { ...current.editor, tabSize },
-                    }));
-                  }}
-                >
-                  {Array.from({ length: 8 }, (_, index) => index + 1).map(
-                    (size) => (
-                      <option key={size} value={size}>
-                        {size} spasi
-                      </option>
-                    ),
-                  )}
-                </select>
-              </label>
-              <label className="settings-check-field">
-                <input
-                  type="checkbox"
-                  checked={settingsDraft.editor.wordWrap}
-                  onChange={(event) => {
-                    const wordWrap = event.currentTarget.checked;
-                    setSettingsDraft((current) => ({
-                      ...current,
-                      editor: { ...current.editor, wordWrap },
-                    }));
-                  }}
-                />
-                <span>Bungkus baris</span>
-              </label>
-            </div>
-
-            <div className="settings-group">
-              <div className="settings-group-title">Terminal</div>
-              <label className="settings-field">
-                <span>Ukuran font (13–28 px)</span>
-                <input
-                  type="number"
-                  min={13}
-                  max={28}
-                  step={0.5}
-                  value={settingsDraft.terminal.fontSize}
-                  aria-label="Ukuran font terminal"
-                  onChange={(event) => {
-                    const fontSize = Number(event.currentTarget.value);
-                    setSettingsDraft((current) => ({
-                      ...current,
-                      terminal: { ...current.terminal, fontSize },
-                    }));
-                  }}
-                />
-              </label>
-              <label className="settings-field">
-                <span>Shell</span>
-                <select
-                  aria-label="Shell terminal"
-                  value={settingsDraft.terminal.shell}
-                  onChange={(event) => {
-                    const shell = event.currentTarget.value;
-                    if (
-                      shell === 'default' ||
-                      shell === 'bash' ||
-                      shell === 'zsh' ||
-                      shell === 'fish' ||
-                      shell === 'sh'
-                    ) {
-                      setSettingsDraft((current) => ({
-                        ...current,
-                        terminal: { ...current.terminal, shell },
-                      }));
-                    }
-                  }}
-                >
-                  <option value="default">Default</option>
-                  <option value="bash">Bash</option>
-                  <option value="zsh">Zsh</option>
-                  <option value="fish">Fish</option>
-                  <option value="sh">sh</option>
-                </select>
-              </label>
-              <div className="setting-help-text">
-                Shell baru digunakan setelah terminal dimulai ulang.
-              </div>
-            </div>
-
-            <div className="settings-group">
-              <div className="settings-group-title">Workspace</div>
-              <label className="settings-check-field">
-                <input
-                  type="checkbox"
-                  checked={settingsDraft.workspace.restoreLastProject}
-                  onChange={(event) => {
-                    const restoreLastProject = event.currentTarget.checked;
-                    setSettingsDraft((current) => ({
-                      ...current,
-                      workspace: { ...current.workspace, restoreLastProject },
-                    }));
-                  }}
-                />
-                <span>Ingat proyek terakhir</span>
-              </label>
-            </div>
-
-            <button
-              type="button"
-              className="primary-action-btn settings-save-button"
-              onClick={() => void handleSaveSettings()}
-            >
-              Simpan Pengaturan
-            </button>
-            {settingsMessage ? (
-              <div className="setting-help-text" role="status">
-                {settingsMessage}
-              </div>
-            ) : null}
-            {settingsError ? (
-              <div className="settings-error" role="alert">
-                {settingsError}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
-
       {contextMenu ? (
         <div
           className="context-menu"
@@ -1197,7 +909,7 @@ export function SideBar({
             }}
           >
             <span>Open Containing Folder</span>
-            <span className="shortcut-hint">Ctrl+Alt+R</span>
+            <span className="shortcut-hint">Ctrl+Alt+R / Ctrl+K R</span>
           </button>
 
           <div className="context-menu-separator" />

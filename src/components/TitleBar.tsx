@@ -4,6 +4,7 @@ import {
   FilePlus,
   FolderOpen,
   FolderPlus,
+  History,
   Maximize2,
   Minimize2,
   Minus,
@@ -37,6 +38,7 @@ interface TitleBarProps {
   onToggleSideBar: () => void;
   onToggleBottomPanel: () => void;
   onOpenCommandPalette: () => void;
+  onOpenRecentProjects: () => void;
   onCycleTheme: () => void;
 }
 
@@ -55,6 +57,7 @@ export function TitleBar({
   onToggleSideBar,
   onToggleBottomPanel,
   onOpenCommandPalette,
+  onOpenRecentProjects,
   onCycleTheme,
 }: TitleBarProps) {
   const handleTitleBarMouseDown = (event: React.MouseEvent<HTMLDivElement>) => {
@@ -70,7 +73,7 @@ export function TitleBar({
 
   return (
     <header className="titlebar" onMouseDown={handleTitleBarMouseDown}>
-      <div className="titlebar-left" data-tauri-drag-region>
+      <div className="titlebar-left">
         <div className="brand-mark" data-tauri-drag-region>
           <span className="brand-badge" aria-hidden="true">
             S
@@ -121,6 +124,15 @@ export function TitleBar({
             <span>Save</span>
           </button>
         </div>
+        <button
+          type="button"
+          className="icon-btn titlebar-recent-btn"
+          onClick={onOpenRecentProjects}
+          aria-label="Buka proyek terakhir"
+          title="Recent Projects"
+        >
+          <History size={15} />
+        </button>
       </div>
 
       <div className="titlebar-drag-area" data-tauri-drag-region>
@@ -134,7 +146,7 @@ export function TitleBar({
             <Search size={13} />
             <span>{workspaceName}</span>
           </span>
-          <span className="shortcut-hint">Ctrl+Shift+P</span>
+          <span className="shortcut-hint">F1 / Ctrl+Shift+P</span>
         </button>
       </div>
 
@@ -153,8 +165,8 @@ export function TitleBar({
           type="button"
           className={`icon-btn ${isBottomPanelOpen ? 'is-active' : ''}`}
           onClick={onToggleBottomPanel}
-          aria-label="Tampilkan atau sembunyikan Terminal"
-          title="Toggle Terminal (Ctrl+J)"
+          aria-label="Tampilkan atau sembunyikan Panel Bawah"
+          title="Toggle Panel Bawah (Ctrl+J)"
         >
           <PanelBottom size={15} />
         </button>
@@ -166,8 +178,8 @@ export function TitleBar({
           aria-label={`Ubah kontras Gruvbox Material (saat ini: ${themePreference})`}
           title={
             themePreference === 'gruvbox-medium'
-              ? 'Kontras: Gruvbox Material Medium'
-              : 'Kontras: Gruvbox Material Hard'
+              ? 'Kontras: Gruvbox Material Medium (Ctrl+K Ctrl+T)'
+              : 'Kontras: Gruvbox Material Hard (Ctrl+K Ctrl+T)'
           }
         >
           {themePreference === 'gruvbox-medium' ? (

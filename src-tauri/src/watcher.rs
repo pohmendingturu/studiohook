@@ -1,4 +1,4 @@
-use crate::workspace::{to_relative_posix, CommandError, IGNORED_DIRS};
+use crate::workspace::{to_relative_posix, CommandError, IGNORED_DIRS, SAVE_TEMP_FILE_PREFIX};
 use notify_debouncer_full::notify::event::{EventKind, ModifyKind, RenameMode};
 use notify_debouncer_full::notify::{
     Config as NotifyConfig, Event, EventKindMask, RecommendedWatcher, RecursiveMode,
@@ -96,12 +96,37 @@ fn relative_path(root: &Path, path: &Path) -> Option<String> {
         .components()
         .any(|component| !matches!(component, Component::Normal(_)))
         || is_ignored_path(relative)
+        || is_internal_save_temp_path(relative)
     {
         return None;
     }
 
     let path = to_relative_posix(root, path).ok()?;
     (!path.is_empty()).then_some(path)
+}
+
+fn is_internal_save_temp_path(relative_path: &Path) -> bool {
+    relative_path.components().any(|component| {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let Some(suffix) = name
+            .strip_prefix(SAVE_TEMP_FILE_PREFIX)
+            .and_then(|name| name.strip_suffix(".tmp"))
+        else {
+            return false;
+        };
+        let Some((process_id, counter)) = suffix.split_once('-') else {
+            return false;
+        };
+        !process_id.is_empty()
+            && !counter.is_empty()
+            && process_id.bytes().all(|byte| byte.is_ascii_digit())
+            && counter.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
 fn is_ignored_path(relative_path: &Path) -> bool {
@@ -290,6 +315,27 @@ mod tests {
         assert!(is_ignored_path(Path::new("src/node_modules/pkg/index.js")));
         assert!(is_ignored_path(Path::new("target/debug/app")));
         assert!(!is_ignored_path(Path::new("src/targeted/file.rs")));
+    }
+
+    #[test]
+    fn filters_only_generated_save_temp_names_and_keeps_normal_dotfiles() {
+        let root = Path::new("/workspace");
+        assert_eq!(
+            relative_path(root, Path::new("/workspace/.studiohook-tmp-123-45.tmp")),
+            None
+        );
+        assert_eq!(
+            relative_path(root, Path::new("/workspace/.env")),
+            Some(".env".to_string())
+        );
+        assert_eq!(
+            relative_path(root, Path::new("/workspace/.gitignore")),
+            Some(".gitignore".to_string())
+        );
+        assert_eq!(
+            relative_path(root, Path::new("/workspace/.studiohook-tmp-note")),
+            Some(".studiohook-tmp-note".to_string())
+        );
     }
 
     #[test]

@@ -95,7 +95,7 @@ export function StatusBar({
           type="button"
           className="statusbar-btn"
           onClick={onOpenProblems}
-          title="Buka panel Problems (Diagnostik LSP)"
+          title="Buka panel Problems (Diagnostik LSP, Ctrl+Shift+M)"
           aria-label={`${errorCount} error, ${warningCount} peringatan`}
         >
           <AlertCircle size={13} />
@@ -138,7 +138,7 @@ export function StatusBar({
           type="button"
           className="statusbar-btn"
           onClick={onCycleTheme}
-          title="Ganti kontras Gruvbox Material (Medium / Hard)"
+          title="Ganti kontras Gruvbox Material (Medium / Hard, Ctrl+K Ctrl+T)"
         >
           <Contrast size={13} />
           <span>

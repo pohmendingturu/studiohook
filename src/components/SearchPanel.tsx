@@ -249,8 +249,8 @@ export function SearchPanel({
                 className="search-expand-btn"
                 onClick={() => setIsReplaceOpen((prev) => !prev)}
                 aria-expanded={isReplaceOpen}
-                aria-label="Toggle Replace"
-                title="Toggle Replace"
+                aria-label="Toggle Replace (Ctrl+Shift+H)"
+                title="Toggle Replace (Ctrl+Shift+H)"
               >
                 {isReplaceOpen ? (
                   <ChevronDown size={14} />

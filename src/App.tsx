@@ -15,7 +15,9 @@ import {
   OpenDocumentTab,
 } from './components/EditorArea';
 import { GitPanel } from './components/GitPanel';
+import { RecentProjectsModal } from './components/RecentProjectsModal';
 import { SearchPanel } from './components/SearchPanel';
+import { SettingsModal } from './components/SettingsModal';
 import {
   CreateEntryRequest,
   ExplorerClipboard,
@@ -26,6 +28,7 @@ import { StatusBar } from './components/StatusBar';
 import { ThemePreference, TitleBar } from './components/TitleBar';
 import {
   closeDocumentOutline,
+  closeWindow,
   copyEntry,
   createDirectory,
   createFile,
@@ -35,28 +38,38 @@ import {
   DEFAULT_APP_SETTINGS,
   FileNode,
   getSettings,
+  getRecentProjects,
   getGitStatus,
   getRuntimeEnvironment,
   GitStatusSummary,
   isWindowMaximized,
   listDirectoryTree,
+  loadWorkspaceSession,
   lspDidChange,
   lspDidClose,
   lspDidOpen,
   lspDidSave,
   LspDiagnosticItem,
   onLspDiagnostics,
+  onWindowCloseRequested,
   onWorkspaceFsChange,
   onWindowResized,
   openContainingFolder,
+  openRecentProject,
   openWorkspaceFolder,
+  pickSaveAsPath,
   parseDocumentOutline,
   readFileContent,
   renameEntry,
+  recordActiveWorkspace,
   RuntimeEnvironment,
   saveSettings,
+  saveFileAs,
+  saveWorkspaceSession,
   TextEditDelta,
   WorkspaceRoot,
+  WorkspaceSession,
+  WorkspaceSessionTab,
   WorkspaceFsChange,
   WorkspaceFsChangePayload,
   writeFileContent,
@@ -67,6 +80,11 @@ const AUTO_SAVE_DELAY_MS = 800;
 const CHORD_TIMEOUT_MS = 1500;
 const WATCHER_BATCH_DELAY_MS = 120;
 const SELF_WRITE_SUPPRESSION_MS = 1600;
+
+interface EditorNotice {
+  id: number;
+  message: string;
+}
 
 function extractErrorMessage(err: unknown, fallback: string): string {
   if (typeof err === 'object' && err !== null && 'message' in err) {
@@ -196,6 +214,15 @@ function workspaceChangePathKeys(change: WorkspaceFsChange): string[] {
   return [change.path];
 }
 
+function safeSessionPosition(
+  value: number,
+  fallback: number,
+  maximum: number,
+): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(Math.max(Math.trunc(value), fallback), maximum);
+}
+
 export function App() {
   const [runtimeEnv, setRuntimeEnv] = useState<RuntimeEnvironment>({
     appName: 'StudioHook',
@@ -206,6 +233,9 @@ export function App() {
   });
   const [isMaximized, setIsMaximized] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
+  const [startupRestoreEnabled, setStartupRestoreEnabled] = useState<boolean | null>(
+    null,
+  );
   const themePreference: ThemePreference = settings.theme;
   const [saveMode, setSaveMode] = useState<SaveMode>(readInitialSaveMode);
   const [activeModule, setActiveModule] = useState<ActivityModule>('explorer');
@@ -214,6 +244,11 @@ export function App() {
   const [bottomPanelTab, setBottomPanelTab] =
     useState<BottomPanelTab>('terminal');
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isRecentProjectsOpen, setIsRecentProjectsOpen] = useState(false);
+  const [recentProjectFeedback, setRecentProjectFeedback] = useState<string | null>(
+    null,
+  );
 
   const [workspace, setWorkspace] = useState<WorkspaceRoot | null>(null);
   const [fileTree, setFileTree] = useState<FileNode[]>([]);
@@ -226,6 +261,20 @@ export function App() {
   const [jumpTarget, setJumpTarget] = useState<EditorJumpTarget | null>(null);
   const [editorActionRequest, setEditorActionRequest] =
     useState<EditorActionRequest | null>(null);
+  const [editorNotice, setEditorNotice] = useState<EditorNotice | null>(null);
+  const [pathMigrations, setPathMigrations] = useState<{
+    migrations: Array<{
+      fromPath: string;
+      toPath: string;
+      savedContent?: string;
+    }>;
+    nonce: number;
+  } | null>(null);
+  const [sessionRestore, setSessionRestore] = useState<{
+    workspacePath: string;
+    session: WorkspaceSession;
+    nonce: number;
+  } | null>(null);
 
   const [symbolsByPath, setSymbolsByPath] = useState<
     Record<string, DocumentSymbolNode[]>
@@ -254,9 +303,23 @@ export function App() {
   const [terminalFocusNonce, setTerminalFocusNonce] = useState(0);
 
   const latestContentsRef = useRef(new Map<string, string>());
+  const sessionPositionsRef = useRef(new Map<string, WorkspaceSessionTab>());
+  const sessionLoadedForWorkspaceRef = useRef<string | null>(null);
+  const sessionSaveTimerRef = useRef<number | null>(null);
+  const sessionSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const sessionRestoreSequenceRef = useRef(0);
+  const workspaceSwitchChainRef = useRef<Promise<void>>(Promise.resolve());
+  const workspaceSwitchCountRef = useRef(0);
+  const flushSessionRef = useRef<() => Promise<void>>(async () => {});
+  const isClosingRef = useRef(false);
   const openTabsRef = useRef(openTabs);
+  const activeTabPathRef = useRef(activeTabPath);
   const conflictsRef = useRef(new Map<string, EditorFileConflict>());
   const autoSavePausedRef = useRef(new Set<string>());
+  const saveAsPendingRef = useRef(new Set<string>());
+  const documentEpochsRef = useRef(new Map<string, number>());
+  const editorNoticeSequenceRef = useRef(0);
+  const pathMigrationSequenceRef = useRef(0);
   const selfWritesRef = useRef(
     new Map<string, { expiresAt: number; recursive: boolean }>(),
   );
@@ -271,8 +334,12 @@ export function App() {
   const pendingChordRef = useRef<'ctrl-k' | null>(null);
   const chordTimerRef = useRef<number | null>(null);
   const lastDiagnosticIndexRef = useRef(-1);
+  const startupRestoreStartedRef = useRef(false);
+  const workspaceOperationSequenceRef = useRef(0);
+  const manualWorkspaceOpenRequestedRef = useRef(false);
 
   openTabsRef.current = openTabs;
+  activeTabPathRef.current = activeTabPath;
   workspacePathRef.current = workspace?.path ?? null;
 
   const setPathConflict = useCallback(
@@ -289,6 +356,176 @@ export function App() {
     },
     [],
   );
+
+  const showEditorNotice = useCallback((error: unknown, fallback: string) => {
+    editorNoticeSequenceRef.current += 1;
+    setEditorNotice({
+      id: editorNoticeSequenceRef.current,
+      message: extractErrorMessage(error, fallback),
+    });
+  }, []);
+
+  const persistSessionSnapshot = useCallback((workspacePath: string) => {
+    if (
+      sessionLoadedForWorkspaceRef.current !== workspacePath ||
+      workspacePathRef.current !== workspacePath
+    ) {
+      return Promise.resolve();
+    }
+    const tabs = openTabsRef.current.map((tab) => {
+      const position = sessionPositionsRef.current.get(tab.path);
+      return {
+        path: tab.path,
+        line: safeSessionPosition(position?.line ?? 1, 1, 1_000_000),
+        column: safeSessionPosition(position?.column ?? 1, 1, 100_000),
+        scrollTop: safeSessionPosition(position?.scrollTop ?? 0, 0, 10_000_000),
+      };
+    });
+    const session: WorkspaceSession = {
+      tabs,
+      activeTabPath: activeTabPathRef.current,
+    };
+    const operation = sessionSaveChainRef.current
+      .catch(() => {})
+      .then(() => saveWorkspaceSession(session));
+    sessionSaveChainRef.current = operation;
+    return operation;
+  }, []);
+
+  const clearSessionSaveTimer = useCallback(() => {
+    if (sessionSaveTimerRef.current !== null) {
+      window.clearTimeout(sessionSaveTimerRef.current);
+      sessionSaveTimerRef.current = null;
+    }
+  }, []);
+
+  const flushCurrentWorkspaceSession = useCallback(async () => {
+    const workspacePath = workspacePathRef.current;
+    clearSessionSaveTimer();
+    if (!workspacePath || sessionLoadedForWorkspaceRef.current !== workspacePath) {
+      return;
+    }
+    await persistSessionSnapshot(workspacePath);
+  }, [clearSessionSaveTimer, persistSessionSnapshot]);
+  flushSessionRef.current = async () => {
+    await workspaceSwitchChainRef.current.catch(() => {});
+    await flushCurrentWorkspaceSession();
+  };
+
+  const scheduleWorkspaceSessionSave = useCallback((workspacePath: string) => {
+    if (
+      sessionLoadedForWorkspaceRef.current !== workspacePath ||
+      workspacePathRef.current !== workspacePath ||
+      workspaceSwitchCountRef.current > 0
+    ) {
+      return;
+    }
+    if (sessionSaveTimerRef.current !== null) {
+      window.clearTimeout(sessionSaveTimerRef.current);
+    }
+    sessionSaveTimerRef.current = window.setTimeout(() => {
+      sessionSaveTimerRef.current = null;
+      if (workspaceSwitchCountRef.current > 0) return;
+      void persistSessionSnapshot(workspacePath).catch((error: unknown) => {
+        showEditorNotice(error, 'Gagal menyimpan sesi workspace.');
+      });
+    }, 350);
+  }, [persistSessionSnapshot, showEditorNotice]);
+
+  const handleSessionPositionsChange = useCallback(
+    (positions: WorkspaceSessionTab[]) => {
+      sessionPositionsRef.current = new Map(
+        positions.map((position) => [
+          position.path,
+          {
+            path: position.path,
+            line: safeSessionPosition(position.line, 1, 1_000_000),
+            column: safeSessionPosition(position.column, 1, 100_000),
+            scrollTop: safeSessionPosition(position.scrollTop, 0, 10_000_000),
+          },
+        ]),
+      );
+      const workspacePath = workspacePathRef.current;
+      if (workspacePath) scheduleWorkspaceSessionSave(workspacePath);
+    },
+    [scheduleWorkspaceSessionSave],
+  );
+
+  useEffect(() => {
+    const workspacePath = workspace?.path;
+    if (workspacePath) scheduleWorkspaceSessionSave(workspacePath);
+  }, [activeTabPath, openTabs, scheduleWorkspaceSessionSave, workspace?.path]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    let resolveListenerReady: (() => void) | null = null;
+    const listenerReady = new Promise<void>((resolve) => {
+      resolveListenerReady = resolve;
+    });
+
+    void onWindowCloseRequested((event) => {
+      event.preventDefault();
+      if (cancelled || isClosingRef.current) return;
+      isClosingRef.current = true;
+
+      void (async () => {
+        let timeoutId: number | null = null;
+        try {
+          await Promise.race([
+            flushSessionRef.current(),
+            new Promise<void>((resolve) => {
+              timeoutId = window.setTimeout(resolve, 1500);
+            }),
+          ]);
+        } catch {
+          // Tutup tetap dilanjutkan bila sesi tidak bisa disimpan.
+        } finally {
+          if (timeoutId !== null) window.clearTimeout(timeoutId);
+          await listenerReady;
+          const stopListening = unlisten;
+          unlisten = null;
+          try {
+            stopListening?.();
+          } catch {
+            // Tutup tetap dilanjutkan bila listener sudah dilepas.
+          }
+          if (!cancelled) {
+            try {
+              await closeWindow();
+            } catch {
+              // Jendela mungkin sudah ditutup oleh sistem.
+            }
+          }
+        }
+      })();
+    }).then((stopListening) => {
+      if (cancelled) {
+        stopListening();
+      } else {
+        unlisten = stopListening;
+      }
+      resolveListenerReady?.();
+      resolveListenerReady = null;
+    }).catch(() => {});
+
+    return () => {
+      cancelled = true;
+      const stopListening = unlisten;
+      unlisten = null;
+      stopListening?.();
+    };
+  }, []);
+
+  const bumpDocumentEpoch = useCallback((path: string) => {
+    const nextEpoch = (documentEpochsRef.current.get(path) ?? 0) + 1;
+    documentEpochsRef.current.set(path, nextEpoch);
+    return nextEpoch;
+  }, []);
+
+  const clearSelfWrite = useCallback((path: string) => {
+    selfWritesRef.current.delete(path);
+  }, []);
 
   const markSelfWrite = useCallback((path: string, recursive = false) => {
     const now = Date.now();
@@ -347,9 +584,15 @@ export function App() {
       if (isMounted) setIsMaximized(maximized);
     });
     void getSettings().then((savedSettings) => {
-      if (isMounted) setSettings(savedSettings);
+      if (isMounted) {
+        setSettings(savedSettings);
+        setStartupRestoreEnabled(savedSettings.workspace.restoreLastProject);
+      }
     }).catch(() => {
-      if (isMounted) setSettings(DEFAULT_APP_SETTINGS);
+      if (isMounted) {
+        setSettings(DEFAULT_APP_SETTINGS);
+        setStartupRestoreEnabled(false);
+      }
     });
     return () => {
       isMounted = false;
@@ -384,6 +627,12 @@ export function App() {
 
     void onLspDiagnostics((payload) => {
       if (isCancelled) return;
+      if (
+        !openTabsRef.current.some((tab) => tab.path === payload.filePath) &&
+        !latestContentsRef.current.has(payload.filePath)
+      ) {
+        return;
+      }
       setDiagnosticsByPath((prev) => ({
         ...prev,
         [payload.filePath]: payload.diagnostics,
@@ -478,18 +727,25 @@ export function App() {
 
   const initializeDocumentIntelligence = useCallback(
     async (path: string, content: string) => {
+      const documentEpoch = bumpDocumentEpoch(path);
       latestContentsRef.current.set(path, content);
       lspVersionsRef.current.set(path, 1);
 
       try {
         const symbols = await parseDocumentOutline(path, content);
+        if (documentEpochsRef.current.get(path) !== documentEpoch) return;
         setSymbolsByPath((prev) => ({ ...prev, [path]: symbols }));
       } catch {
-        setSymbolsByPath((prev) => ({ ...prev, [path]: [] }));
+        if (documentEpochsRef.current.get(path) === documentEpoch) {
+          setSymbolsByPath((prev) => ({ ...prev, [path]: [] }));
+        }
       }
+
+      if (documentEpochsRef.current.get(path) !== documentEpoch) return;
 
       try {
         const status = await lspDidOpen(path, content);
+        if (documentEpochsRef.current.get(path) !== documentEpoch) return;
         if (!status.available && status.message) {
           setLspServerMessage(status.message);
         } else if (status.available) {
@@ -499,11 +755,12 @@ export function App() {
         // Kegagalan koneksi LSP tidak menghalangi penyuntingan berkas
       }
     },
-    [],
+    [bumpDocumentEpoch],
   );
 
   const teardownDocumentIntelligence = useCallback(
     (path: string) => {
+      bumpDocumentEpoch(path);
       clearAutoSaveTimer(path);
       autoSavePausedRef.current.delete(path);
       setPathConflict(path, null);
@@ -522,7 +779,7 @@ export function App() {
       void closeDocumentOutline(path);
       void lspDidClose(path);
     },
-    [clearAutoSaveTimer, setPathConflict],
+    [bumpDocumentEpoch, clearAutoSaveTimer, setPathConflict],
   );
 
   const pauseAutoSaveForConflict = useCallback(
@@ -569,16 +826,23 @@ export function App() {
         setActiveTabPath(doc.path);
         setCursorPosition({ line: 1, column: 1 });
         void initializeDocumentIntelligence(doc.path, doc.content);
-      } catch {
-        // Berkas biner atau tidak terbaca dilewati dengan aman
+      } catch (error) {
+        showEditorNotice(error, 'Gagal membuka berkas.');
       }
     },
-    [initializeDocumentIntelligence, openTabs],
+    [initializeDocumentIntelligence, openTabs, showEditorNotice],
   );
 
-  const handleOpenWorkspace = useCallback(async () => {
-    const selected = await openWorkspaceFolder();
-    if (!selected) return;
+  const handleWorkspaceOpened = useCallback(async (
+    selected: WorkspaceRoot,
+    sequence: number,
+  ) => {
+    if (sequence !== workspaceOperationSequenceRef.current) return;
+
+    clearSessionSaveTimer();
+    sessionLoadedForWorkspaceRef.current = null;
+    sessionPositionsRef.current.clear();
+    setSessionRestore(null);
 
     for (const timerId of autoSaveTimersRef.current.values()) {
       window.clearTimeout(timerId);
@@ -586,7 +850,9 @@ export function App() {
     autoSaveTimersRef.current.clear();
     latestContentsRef.current.clear();
     lspVersionsRef.current.clear();
+    documentEpochsRef.current.clear();
     autoSavePausedRef.current.clear();
+    saveAsPendingRef.current.clear();
     conflictsRef.current.clear();
     selfWritesRef.current.clear();
     pendingWatcherChangesRef.current = [];
@@ -611,29 +877,279 @@ export function App() {
     setExplorerClipboard(null);
     setSearchFolderScope('');
 
+    void recordActiveWorkspace()
+      .then(() => {
+        if (sequence === workspaceOperationSequenceRef.current) {
+          setRecentProjectFeedback(null);
+        }
+      })
+      .catch((error: unknown) => {
+        if (sequence === workspaceOperationSequenceRef.current) {
+          setRecentProjectFeedback(
+            `Workspace terbuka, tetapi riwayat gagal disimpan: ${extractErrorMessage(
+              error,
+              'gagal menulis file riwayat.',
+            )}`,
+          );
+        }
+      });
+
     const tree = await listDirectoryTree(selected.path);
+    if (sequence !== workspaceOperationSequenceRef.current) return;
     setFileTree(tree);
 
-    const readmeNode = tree.find(
-      (node) => node.kind === 'file' && node.name.toLowerCase() === 'readme.md',
-    );
-    const initialFile = readmeNode ? readmeNode.path : findFirstFilePath(tree);
-    if (initialFile) {
-      const doc = await readFileContent(initialFile);
-      setOpenTabs([
-        {
-          path: doc.path,
-          name: doc.name,
-          language: doc.language,
-          content: doc.content,
-          isDirty: false,
-        },
-      ]);
-      setActiveTabPath(doc.path);
-      setCursorPosition({ line: 1, column: 1 });
-      void initializeDocumentIntelligence(doc.path, doc.content);
+    let savedSession: WorkspaceSession | null = null;
+    try {
+      savedSession = await loadWorkspaceSession();
+    } catch {
+      // File yang rusak atau tidak tersedia menggunakan pembukaan awal biasa.
     }
-  }, [initializeDocumentIntelligence]);
+    if (sequence !== workspaceOperationSequenceRef.current) return;
+
+    const restorePositions = new Map<string, WorkspaceSessionTab>();
+    const restoredTabs: OpenDocumentTab[] = [];
+    if (savedSession && Array.isArray(savedSession.tabs)) {
+      for (const savedPosition of savedSession.tabs) {
+        if (
+          typeof savedPosition.path !== 'string' ||
+          !Number.isFinite(savedPosition.line) ||
+          !Number.isFinite(savedPosition.column) ||
+          !Number.isFinite(savedPosition.scrollTop)
+        ) {
+          continue;
+        }
+        try {
+          const doc = await readFileContent(savedPosition.path);
+          if (sequence !== workspaceOperationSequenceRef.current) return;
+          const position: WorkspaceSessionTab = {
+            path: doc.path,
+            line: safeSessionPosition(savedPosition.line, 1, 1_000_000),
+            column: safeSessionPosition(savedPosition.column, 1, 100_000),
+            scrollTop: safeSessionPosition(savedPosition.scrollTop, 0, 10_000_000),
+          };
+          restorePositions.set(doc.path, position);
+          restoredTabs.push({
+            path: doc.path,
+            name: doc.name,
+            language: doc.language,
+            content: doc.content,
+            isDirty: false,
+          });
+          latestContentsRef.current.set(doc.path, doc.content);
+          void initializeDocumentIntelligence(doc.path, doc.content);
+        } catch {
+          // Perubahan file setelah validasi backend membatalkan tab itu saja.
+        }
+      }
+    }
+
+    const useSavedEmptySession = savedSession !== null && savedSession.tabs.length === 0;
+    const hasRestorableTabs = restoredTabs.length > 0;
+    let finalTabs = restoredTabs;
+    if (!hasRestorableTabs && !useSavedEmptySession) {
+      const readmeNode = tree.find(
+        (node) => node.kind === 'file' && node.name.toLowerCase() === 'readme.md',
+      );
+      const initialFile = readmeNode ? readmeNode.path : findFirstFilePath(tree);
+      if (initialFile) {
+        try {
+          const doc = await readFileContent(initialFile);
+          if (sequence !== workspaceOperationSequenceRef.current) return;
+          finalTabs = [{
+            path: doc.path,
+            name: doc.name,
+            language: doc.language,
+            content: doc.content,
+            isDirty: false,
+          }];
+          latestContentsRef.current.set(doc.path, doc.content);
+          void initializeDocumentIntelligence(doc.path, doc.content);
+        } catch (error) {
+          if (savedSession === null) {
+            showEditorNotice(error, 'Gagal membuka berkas awal workspace.');
+          }
+          finalTabs = [];
+        }
+      }
+    }
+    if (sequence !== workspaceOperationSequenceRef.current) return;
+
+    let restoredActivePath: string | null = null;
+    if (hasRestorableTabs && savedSession) {
+      restoredActivePath =
+        savedSession.activeTabPath &&
+        restoredTabs.some((tab) => tab.path === savedSession?.activeTabPath)
+          ? savedSession.activeTabPath
+          : restoredTabs[0]?.path ?? null;
+      const restoredSession: WorkspaceSession = {
+        tabs: restoredTabs.map((tab) =>
+          restorePositions.get(tab.path) ?? {
+            path: tab.path,
+            line: 1,
+            column: 1,
+            scrollTop: 0,
+          },
+        ),
+        activeTabPath: restoredActivePath,
+      };
+      sessionRestoreSequenceRef.current += 1;
+      setSessionRestore({
+        workspacePath: selected.path,
+        session: restoredSession,
+        nonce: sessionRestoreSequenceRef.current,
+      });
+      sessionPositionsRef.current = restorePositions;
+    } else {
+      sessionPositionsRef.current = new Map(
+        finalTabs.map((tab) => [tab.path, {
+          path: tab.path,
+          line: 1,
+          column: 1,
+          scrollTop: 0,
+        }]),
+      );
+      if (finalTabs.length > 0) restoredActivePath = finalTabs[0].path;
+    }
+
+    sessionLoadedForWorkspaceRef.current = selected.path;
+    setOpenTabs(finalTabs);
+    setActiveTabPath(restoredActivePath);
+    openTabsRef.current = finalTabs;
+    activeTabPathRef.current = restoredActivePath;
+    scheduleWorkspaceSessionSave(selected.path);
+    const activePosition = restoredActivePath
+      ? sessionPositionsRef.current.get(restoredActivePath)
+      : undefined;
+    setCursorPosition({
+      line: safeSessionPosition(activePosition?.line ?? 1, 1, 1_000_000),
+      column: safeSessionPosition(activePosition?.column ?? 1, 1, 100_000),
+    });
+  }, [
+    clearSessionSaveTimer,
+    initializeDocumentIntelligence,
+    scheduleWorkspaceSessionSave,
+    showEditorNotice,
+  ]);
+
+  const runWorkspaceSwitch = useCallback(async (operation: () => Promise<void>) => {
+    workspaceSwitchCountRef.current += 1;
+    const previous = workspaceSwitchChainRef.current;
+    let release: () => void = () => {};
+    workspaceSwitchChainRef.current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous.catch(() => {});
+    try {
+      await operation();
+    } finally {
+      workspaceSwitchCountRef.current = Math.max(
+        0,
+        workspaceSwitchCountRef.current - 1,
+      );
+      release();
+      if (
+        workspaceSwitchCountRef.current === 0 &&
+        workspacePathRef.current &&
+        sessionLoadedForWorkspaceRef.current === workspacePathRef.current
+      ) {
+        scheduleWorkspaceSessionSave(workspacePathRef.current);
+      }
+    }
+  }, [scheduleWorkspaceSessionSave]);
+
+  const handleOpenWorkspace = useCallback(async () => {
+    manualWorkspaceOpenRequestedRef.current = true;
+    await runWorkspaceSwitch(async () => {
+      const sequence = workspaceOperationSequenceRef.current + 1;
+      workspaceOperationSequenceRef.current = sequence;
+      try {
+        await flushCurrentWorkspaceSession();
+      } catch (error) {
+        showEditorNotice(error, 'Gagal menyimpan sesi sebelum pindah proyek.');
+      }
+      if (sequence !== workspaceOperationSequenceRef.current) return;
+      const selected = await openWorkspaceFolder();
+      if (!selected || sequence !== workspaceOperationSequenceRef.current) return;
+      await handleWorkspaceOpened(selected, sequence);
+    });
+  }, [
+    flushCurrentWorkspaceSession,
+    handleWorkspaceOpened,
+    runWorkspaceSwitch,
+    showEditorNotice,
+  ]);
+
+  const handleOpenRecentProject = useCallback(
+    async (projectPath: string) => {
+      manualWorkspaceOpenRequestedRef.current = true;
+      await runWorkspaceSwitch(async () => {
+        const sequence = workspaceOperationSequenceRef.current + 1;
+        workspaceOperationSequenceRef.current = sequence;
+        try {
+          await flushCurrentWorkspaceSession();
+        } catch (error) {
+          showEditorNotice(error, 'Gagal menyimpan sesi sebelum pindah proyek.');
+        }
+        if (sequence !== workspaceOperationSequenceRef.current) return;
+        const selected = await openRecentProject(projectPath);
+        await handleWorkspaceOpened(selected, sequence);
+      });
+    },
+    [
+      flushCurrentWorkspaceSession,
+      handleWorkspaceOpened,
+      runWorkspaceSwitch,
+      showEditorNotice,
+    ],
+  );
+
+  useEffect(() => {
+    if (startupRestoreEnabled !== true || startupRestoreStartedRef.current) return;
+    startupRestoreStartedRef.current = true;
+    if (manualWorkspaceOpenRequestedRef.current) return;
+
+    void runWorkspaceSwitch(async () => {
+      if (manualWorkspaceOpenRequestedRef.current) return;
+      const sequence = workspaceOperationSequenceRef.current + 1;
+      workspaceOperationSequenceRef.current = sequence;
+      try {
+        const recentProjects = await getRecentProjects();
+        if (manualWorkspaceOpenRequestedRef.current) return;
+
+        for (const project of recentProjects) {
+          if (manualWorkspaceOpenRequestedRef.current) return;
+          try {
+            const selected = await openRecentProject(project.path);
+            // Once Rust changes the active root, finish synchronizing the UI before
+            // a queued manual workspace switch can start.
+            await handleWorkspaceOpened(selected, sequence);
+            return;
+          } catch (error: unknown) {
+            const code =
+              typeof error === 'object' &&
+              error !== null &&
+              'code' in error &&
+              typeof error.code === 'string'
+                ? error.code
+                : null;
+            if (code === 'INVALID_PATH' || code === 'RECENT_PROJECT_NOT_FOUND') {
+              continue;
+            }
+            setRecentProjectFeedback(
+              extractErrorMessage(error, 'Pemulihan proyek terakhir gagal.'),
+            );
+            return;
+          }
+        }
+      } catch (error: unknown) {
+        if (sequence === workspaceOperationSequenceRef.current) {
+          setRecentProjectFeedback(
+            extractErrorMessage(error, 'Pemulihan proyek terakhir gagal.'),
+          );
+        }
+      }
+    });
+  }, [handleWorkspaceOpened, runWorkspaceSwitch, startupRestoreEnabled]);
 
   const handleSelectActivityModule = useCallback(
     (module: ActivityModule) => {
@@ -775,7 +1291,8 @@ export function App() {
       void refreshGitStatus();
 
       const newName = normalizedNewPath.split('/').pop() ?? normalizedNewPath;
-      const affectedTabs = openTabs.filter(
+      const tabsBeforeRename = openTabsRef.current;
+      const affectedTabs = tabsBeforeRename.filter(
         (tab) => tab.path === oldPath || tab.path.startsWith(`${oldPath}/`),
       );
       const latestByPath = new Map(
@@ -792,11 +1309,42 @@ export function App() {
             ? normalizedNewPath
             : `${normalizedNewPath}${tab.path.slice(oldPath.length)}`;
         teardownDocumentIntelligence(tab.path);
+        latestContentsRef.current.delete(tab.path);
+        latestContentsRef.current.set(nextPath, latestText);
         void initializeDocumentIntelligence(nextPath, latestText);
       }
 
-      setOpenTabs((prev) =>
-        prev.map((tab) => {
+      if (affectedTabs.length > 0) {
+        pathMigrationSequenceRef.current += 1;
+        setPathMigrations({
+          migrations: affectedTabs.map((tab) => ({
+            fromPath: tab.path,
+            toPath: tab.path === oldPath
+              ? normalizedNewPath
+              : `${normalizedNewPath}${tab.path.slice(oldPath.length)}`,
+          })),
+          nonce: pathMigrationSequenceRef.current,
+        });
+
+        const nextPositions = new Map(sessionPositionsRef.current);
+        for (const tab of affectedTabs) {
+          const nextPath = tab.path === oldPath
+            ? normalizedNewPath
+            : `${normalizedNewPath}${tab.path.slice(oldPath.length)}`;
+          const position = nextPositions.get(tab.path);
+          nextPositions.delete(tab.path);
+          if (position) nextPositions.set(nextPath, { ...position, path: nextPath });
+        }
+        sessionPositionsRef.current = nextPositions;
+
+        const activePath = activeTabPathRef.current;
+        if (activePath === oldPath) activeTabPathRef.current = normalizedNewPath;
+        else if (activePath?.startsWith(`${oldPath}/`)) {
+          activeTabPathRef.current = `${normalizedNewPath}${activePath.slice(oldPath.length)}`;
+        }
+      }
+
+      const renamedTabs = tabsBeforeRename.map((tab) => {
           if (tab.path === oldPath) {
             return {
               ...tab,
@@ -814,27 +1362,33 @@ export function App() {
             };
           }
           return tab;
-        }),
-      );
+        });
+      openTabsRef.current = renamedTabs;
+      setOpenTabs(renamedTabs);
 
-      setActiveTabPath((prev) => {
-        if (!prev) return null;
-        if (prev === oldPath) return normalizedNewPath;
-        if (prev.startsWith(`${oldPath}/`)) {
-          return `${normalizedNewPath}${prev.slice(oldPath.length)}`;
-        }
-        return prev;
-      });
+      const activePath = activeTabPathRef.current;
+      const nextActivePath = activePath === oldPath
+        ? normalizedNewPath
+        : activePath?.startsWith(`${oldPath}/`)
+          ? `${normalizedNewPath}${activePath.slice(oldPath.length)}`
+          : activePath;
+      activeTabPathRef.current = nextActivePath;
+      setActiveTabPath(nextActivePath);
+      if (affectedTabs.length > 0 && workspacePathRef.current) {
+        scheduleWorkspaceSessionSave(workspacePathRef.current);
+      }
 
       return normalizedNewPath;
     },
     [
       initializeDocumentIntelligence,
-      openTabs,
       refreshGitStatus,
       refreshWorkspaceTree,
       teardownDocumentIntelligence,
       markSelfWrite,
+      scheduleWorkspaceSessionSave,
+      workspace,
+      setPathMigrations,
     ],
   );
 
@@ -934,8 +1488,10 @@ export function App() {
       );
 
       for (const tab of cleanOpenTabs) {
+        const documentEpoch = documentEpochsRef.current.get(tab.path) ?? 0;
         try {
           const freshDoc = await readFileContent(tab.path);
+          if (documentEpochsRef.current.get(tab.path) !== documentEpoch) continue;
           latestContentsRef.current.set(tab.path, freshDoc.content);
           const nextVersion = (lspVersionsRef.current.get(tab.path) ?? 1) + 1;
           lspVersionsRef.current.set(tab.path, nextVersion);
@@ -950,6 +1506,7 @@ export function App() {
 
           void parseDocumentOutline(tab.path, freshDoc.content)
             .then((symbols) => {
+              if (documentEpochsRef.current.get(tab.path) !== documentEpoch) return;
               setSymbolsByPath((prev) => ({ ...prev, [tab.path]: symbols }));
             })
             .catch(() => {});
@@ -981,8 +1538,10 @@ export function App() {
       );
 
       for (const tab of cleanOpenTabs) {
+        const documentEpoch = documentEpochsRef.current.get(tab.path) ?? 0;
         try {
           const freshDoc = await readFileContent(tab.path);
+          if (documentEpochsRef.current.get(tab.path) !== documentEpoch) continue;
           latestContentsRef.current.set(tab.path, freshDoc.content);
           const nextVersion = (lspVersionsRef.current.get(tab.path) ?? 1) + 1;
           lspVersionsRef.current.set(tab.path, nextVersion);
@@ -997,6 +1556,7 @@ export function App() {
 
           void parseDocumentOutline(tab.path, freshDoc.content)
             .then((symbols) => {
+              if (documentEpochsRef.current.get(tab.path) !== documentEpoch) return;
               setSymbolsByPath((prev) => ({ ...prev, [tab.path]: symbols }));
             })
             .catch(() => {});
@@ -1079,8 +1639,15 @@ export function App() {
     async (path: string, content: string) => {
       clearAutoSaveTimer(path);
       markSelfWrite(path);
-      await writeFileContent(path, content);
+      try {
+        await writeFileContent(path, content);
+      } catch (error) {
+        clearSelfWrite(path);
+        showEditorNotice(error, 'Gagal menyimpan berkas.');
+        return false;
+      }
       markSelfWrite(path);
+      setEditorNotice(null);
       autoSavePausedRef.current.delete(path);
       setPathConflict(path, null);
       const latestText = latestContentsRef.current.get(path) ?? content;
@@ -1092,8 +1659,37 @@ export function App() {
       );
       void lspDidSave(path, content);
       void refreshGitStatus();
+      return true;
     },
-    [clearAutoSaveTimer, markSelfWrite, refreshGitStatus, setPathConflict],
+    [
+      clearAutoSaveTimer,
+      clearSelfWrite,
+      markSelfWrite,
+      refreshGitStatus,
+      setPathConflict,
+      showEditorNotice,
+    ],
+  );
+
+  const scheduleAutoSave = useCallback(
+    (path: string) => {
+      if (saveMode !== 'afterDelay' || saveAsPendingRef.current.has(path)) return;
+      clearAutoSaveTimer(path);
+      const timerId = window.setTimeout(() => {
+        autoSaveTimersRef.current.delete(path);
+        if (
+          conflictsRef.current.has(path) ||
+          autoSavePausedRef.current.has(path) ||
+          saveAsPendingRef.current.has(path)
+        ) {
+          return;
+        }
+        const latest = latestContentsRef.current.get(path);
+        if (latest !== undefined) void handleSaveTab(path, latest);
+      }, AUTO_SAVE_DELAY_MS);
+      autoSaveTimersRef.current.set(path, timerId);
+    },
+    [clearAutoSaveTimer, handleSaveTab, saveMode],
   );
 
   const handleDirtyChange = useCallback(
@@ -1117,37 +1713,175 @@ export function App() {
         return;
       }
 
+      if (saveAsPendingRef.current.has(path)) {
+        clearAutoSaveTimer(path);
+        return;
+      }
+
       autoSavePausedRef.current.delete(path);
 
-      if (saveMode === 'afterDelay') {
-        clearAutoSaveTimer(path);
-        const timerId = window.setTimeout(() => {
-          autoSaveTimersRef.current.delete(path);
-          if (
-            conflictsRef.current.has(path) ||
-            autoSavePausedRef.current.has(path)
-          ) {
-            return;
-          }
-          const latest = latestContentsRef.current.get(path);
-          if (latest !== undefined) {
-            void handleSaveTab(path, latest);
-          }
-        }, AUTO_SAVE_DELAY_MS);
-        autoSaveTimersRef.current.set(path, timerId);
-      }
+      scheduleAutoSave(path);
     },
-    [clearAutoSaveTimer, handleSaveTab, saveMode],
+    [clearAutoSaveTimer, scheduleAutoSave],
   );
+
+  const handleSaveAs = useCallback(async () => {
+    const sourcePath = activeTabPathRef.current;
+    const sourceWorkspace = workspace;
+    if (!sourcePath || !sourceWorkspace) return;
+    if (saveAsPendingRef.current.has(sourcePath)) return;
+
+    const sourceTab = openTabsRef.current.find((tab) => tab.path === sourcePath);
+    if (!sourceTab) return;
+
+    saveAsPendingRef.current.add(sourcePath);
+    clearAutoSaveTimer(sourcePath);
+    let shouldResumeAutoSave = true;
+    let targetPathForSuppression: string | null = null;
+
+    try {
+      const selection = await pickSaveAsPath(sourceTab.name);
+      if (!selection) return;
+
+      if (
+        workspacePathRef.current !== sourceWorkspace.path ||
+        selection.workspacePath !== sourceWorkspace.path
+      ) {
+        showEditorNotice(
+          { message: 'Workspace berubah saat dialog simpan terbuka.' },
+          'Workspace berubah saat dialog simpan terbuka.',
+        );
+        return;
+      }
+
+      const latestContent =
+        latestContentsRef.current.get(sourcePath) ?? sourceTab.content;
+      if (selection.path === sourcePath) {
+        shouldResumeAutoSave = !(await handleSaveTab(sourcePath, latestContent));
+        return;
+      }
+
+      if (
+        openTabsRef.current.some(
+          (tab) => tab.path === selection.path && tab.path !== sourcePath,
+        )
+      ) {
+        showEditorNotice(
+          {
+            message:
+              'Target sudah terbuka di tab lain. Tutup tab tersebut atau pilih nama lain.',
+          },
+          'Target sudah terbuka di tab lain.',
+        );
+        return;
+      }
+
+      markSelfWrite(selection.path);
+      targetPathForSuppression = selection.path;
+      const saved = await saveFileAs(selection, latestContent);
+      if (workspacePathRef.current !== sourceWorkspace.path) {
+        clearSelfWrite(selection.path);
+        targetPathForSuppression = null;
+        showEditorNotice(
+          { message: 'Workspace berubah setelah berkas tersimpan.' },
+          'Workspace berubah setelah berkas tersimpan.',
+        );
+        shouldResumeAutoSave = false;
+        return;
+      }
+
+      markSelfWrite(saved.path);
+      targetPathForSuppression = null;
+      shouldResumeAutoSave = false;
+
+      const stillOpen = openTabsRef.current.some(
+        (tab) => tab.path === sourcePath,
+      );
+      if (stillOpen) {
+        const wasActive = activeTabPathRef.current === sourcePath;
+        teardownDocumentIntelligence(sourcePath);
+        latestContentsRef.current.delete(sourcePath);
+        latestContentsRef.current.set(saved.path, latestContent);
+        const savedPosition = sessionPositionsRef.current.get(sourcePath);
+        sessionPositionsRef.current.delete(sourcePath);
+        if (savedPosition) {
+          sessionPositionsRef.current.set(saved.path, {
+            ...savedPosition,
+            path: saved.path,
+          });
+        }
+        initializeDocumentIntelligence(saved.path, latestContent);
+        pathMigrationSequenceRef.current += 1;
+        setPathMigrations({
+          migrations: [{
+            fromPath: sourcePath,
+            toPath: saved.path,
+            savedContent: latestContent,
+          }],
+          nonce: pathMigrationSequenceRef.current,
+        });
+        const migratedTabs = openTabsRef.current.map((tab) =>
+            tab.path === sourcePath
+              ? {
+                  ...tab,
+                  path: saved.path,
+                  name: saved.name,
+                  language: saved.language,
+                  content: latestContent,
+                  isDirty: false,
+                }
+              : tab,
+          );
+        openTabsRef.current = migratedTabs;
+        setOpenTabs(migratedTabs);
+        if (wasActive) {
+          activeTabPathRef.current = saved.path;
+          setActiveTabPath(saved.path);
+        }
+        if (workspacePathRef.current) {
+          scheduleWorkspaceSessionSave(workspacePathRef.current);
+        }
+      }
+
+      setEditorNotice(null);
+      void refreshWorkspaceTree().catch(() => {});
+      void refreshGitStatus();
+    } catch (error) {
+      if (targetPathForSuppression) clearSelfWrite(targetPathForSuppression);
+      showEditorNotice(error, 'Gagal menyimpan salinan berkas.');
+    } finally {
+      saveAsPendingRef.current.delete(sourcePath);
+      if (shouldResumeAutoSave) {
+        const stillDirty = openTabsRef.current.some(
+          (tab) => tab.path === sourcePath && tab.isDirty,
+        );
+        if (stillDirty) scheduleAutoSave(sourcePath);
+      }
+    }
+  }, [
+    clearAutoSaveTimer,
+    clearSelfWrite,
+    handleSaveTab,
+    initializeDocumentIntelligence,
+    markSelfWrite,
+    refreshGitStatus,
+    refreshWorkspaceTree,
+    scheduleAutoSave,
+    showEditorNotice,
+    teardownDocumentIntelligence,
+    workspace,
+  ]);
 
   const handleDocumentChange = useCallback(
     (path: string, content: string, edits: TextEditDelta[]) => {
+      const documentEpoch = documentEpochsRef.current.get(path) ?? 0;
       latestContentsRef.current.set(path, content);
       const nextVersion = (lspVersionsRef.current.get(path) ?? 1) + 1;
       lspVersionsRef.current.set(path, nextVersion);
 
       void parseDocumentOutline(path, content, edits)
         .then((symbols) => {
+          if (documentEpochsRef.current.get(path) !== documentEpoch) return;
           setSymbolsByPath((prev) => ({ ...prev, [path]: symbols }));
         })
         .catch(() => {
@@ -1184,6 +1918,7 @@ export function App() {
         setActiveTabPath((previous) => (previous === fromPath ? doc.path : previous));
         setPathConflict(fromPath, null);
       } else {
+        const documentEpoch = documentEpochsRef.current.get(path) ?? 0;
         latestContentsRef.current.set(path, doc.content);
         const nextVersion = (lspVersionsRef.current.get(path) ?? 1) + 1;
         lspVersionsRef.current.set(path, nextVersion);
@@ -1195,10 +1930,15 @@ export function App() {
           ),
         );
         void parseDocumentOutline(path, doc.content)
-          .then((symbols) =>
-            setSymbolsByPath((previous) => ({ ...previous, [path]: symbols })),
-          )
-          .catch(() => setSymbolsByPath((previous) => ({ ...previous, [path]: [] })));
+          .then((symbols) => {
+            if (documentEpochsRef.current.get(path) !== documentEpoch) return;
+            setSymbolsByPath((previous) => ({ ...previous, [path]: symbols }));
+          })
+          .catch(() => {
+            if (documentEpochsRef.current.get(path) === documentEpoch) {
+              setSymbolsByPath((previous) => ({ ...previous, [path]: [] }));
+            }
+          });
         void lspDidChange(path, nextVersion, doc.content);
       }
 
@@ -1224,10 +1964,16 @@ export function App() {
       if (!workspacePath) return;
       const startingTab = openTabsRef.current.find((tab) => tab.path === path);
       if (!startingTab) return;
+      const documentEpoch = documentEpochsRef.current.get(path) ?? 0;
 
       try {
         const doc = await readFileContent(path);
-        if (workspacePathRef.current !== workspacePath) return;
+        if (
+          workspacePathRef.current !== workspacePath ||
+          documentEpochsRef.current.get(path) !== documentEpoch
+        ) {
+          return;
+        }
         const currentTab = openTabsRef.current.find((tab) => tab.path === path);
         if (!currentTab) return;
         const latest = latestContentsRef.current.get(path) ?? currentTab.content;
@@ -1248,7 +1994,12 @@ export function App() {
           autoSavePausedRef.current.delete(path);
         }
       } catch (error) {
-        if (workspacePathRef.current !== workspacePath) return;
+        if (
+          workspacePathRef.current !== workspacePath ||
+          documentEpochsRef.current.get(path) !== documentEpoch
+        ) {
+          return;
+        }
         const currentTab = openTabsRef.current.find((tab) => tab.path === path);
         if (currentTab) {
           pauseAutoSaveForConflict(
@@ -1271,6 +2022,7 @@ export function App() {
         .map((tab) => tab.path);
 
       for (const path of affectedPaths) {
+        const documentEpoch = documentEpochsRef.current.get(path) ?? 0;
         const currentTab = openTabsRef.current.find((tab) => tab.path === path);
         if (!currentTab) continue;
         const latest = latestContentsRef.current.get(path) ?? currentTab.content;
@@ -1294,7 +2046,12 @@ export function App() {
 
         try {
           const doc = await readFileContent(nextPath);
-          if (workspacePathRef.current !== workspacePath) return;
+          if (
+            workspacePathRef.current !== workspacePath ||
+            documentEpochsRef.current.get(path) !== documentEpoch
+          ) {
+            return;
+          }
           const stillOpen = openTabsRef.current.find((tab) => tab.path === path);
           if (!stillOpen) continue;
           const currentText = latestContentsRef.current.get(path) ?? stillOpen.content;
@@ -1304,7 +2061,12 @@ export function App() {
           }
           applyDiskDocument(doc.path, doc, path);
         } catch (error) {
-          if (workspacePathRef.current !== workspacePath) return;
+          if (
+            workspacePathRef.current !== workspacePath ||
+            documentEpochsRef.current.get(path) !== documentEpoch
+          ) {
+            return;
+          }
           if (isFileNotFoundError(error)) {
             pauseAutoSaveForConflict(path, { kind: 'deleted' }, false);
           } else {
@@ -1323,6 +2085,7 @@ export function App() {
       const conflict = conflictsRef.current.get(path);
       const tab = openTabsRef.current.find((item) => item.path === path);
       if (!conflict || !tab) return;
+      const documentEpoch = documentEpochsRef.current.get(path) ?? 0;
 
       if (action === 'close') {
         handleCloseTab(path);
@@ -1351,7 +2114,12 @@ export function App() {
           : path;
       try {
         const doc = await readFileContent(targetPath);
-        if (workspacePathRef.current !== workspacePath) return;
+        if (
+          workspacePathRef.current !== workspacePath ||
+          documentEpochsRef.current.get(path) !== documentEpoch
+        ) {
+          return;
+        }
         if (action === 'load-renamed' && targetPath !== path) {
           const existingTarget = openTabsRef.current.find(
             (item) => item.path === targetPath && item.path !== path,
@@ -1368,7 +2136,12 @@ export function App() {
           applyDiskDocument(path, doc);
         }
       } catch (error) {
-        if (workspacePathRef.current !== workspacePath) return;
+        if (
+          workspacePathRef.current !== workspacePath ||
+          documentEpochsRef.current.get(path) !== documentEpoch
+        ) {
+          return;
+        }
         if (isFileNotFoundError(error)) {
           pauseAutoSaveForConflict(path, { kind: 'deleted' }, false);
         } else if (conflict.kind === 'renamed') {
@@ -1548,6 +2321,18 @@ export function App() {
     setSettings(savedSettings);
   }, []);
 
+  const handleOpenSettings = useCallback(() => {
+    clearPendingChord();
+    setIsPaletteOpen(false);
+    setIsSettingsOpen(true);
+  }, [clearPendingChord]);
+
+  const handleToggleSettings = useCallback(() => {
+    clearPendingChord();
+    setIsPaletteOpen(false);
+    setIsSettingsOpen((isOpen) => !isOpen);
+  }, [clearPendingChord]);
+
   const handleCycleTheme = useCallback(() => {
     const nextSettings: AppSettings = {
       ...settings,
@@ -1662,6 +2447,19 @@ export function App() {
       const inTerminal = isInsideTerminal(event.target);
       const inEditable = isEditableField(event.target);
 
+      if (
+        event.ctrlKey &&
+        !event.shiftKey &&
+        !event.altKey &&
+        !inTerminal &&
+        !inEditable &&
+        (event.key === ',' || event.code === 'Comma')
+      ) {
+        event.preventDefault();
+        handleToggleSettings();
+        return;
+      }
+
       if (pendingChordRef.current === 'ctrl-k') {
         if (
           key === 'control' ||
@@ -1750,6 +2548,19 @@ export function App() {
       if (event.ctrlKey && event.shiftKey && !event.altKey && key === 'h') {
         event.preventDefault();
         handleOpenSearchReplace();
+        return;
+      }
+
+      if (
+        event.ctrlKey &&
+        event.shiftKey &&
+        !event.altKey &&
+        key === 's' &&
+        !inTerminal &&
+        !inEditable
+      ) {
+        event.preventDefault();
+        void handleSaveAs();
         return;
       }
 
@@ -1916,6 +2727,8 @@ export function App() {
     handleCopyActiveFilePath,
     handleCycleTheme,
     handleFocusExplorer,
+    handleToggleSettings,
+    handleSaveAs,
     handleOpenContainingFolder,
     handleOpenSearchReplace,
     handleOpenWorkspace,
@@ -1939,6 +2752,11 @@ export function App() {
         label: 'File: Buka Folder Workspace...',
         shortcut: 'Ctrl+O',
         onExecute: () => void handleOpenWorkspace(),
+      },
+      {
+        id: 'recent-projects',
+        label: 'File: Buka Proyek Terakhir...',
+        onExecute: () => setIsRecentProjectsOpen(true),
       },
       {
         id: 'new-file',
@@ -1982,6 +2800,12 @@ export function App() {
             void handleSaveTab(activeDocument.path, latest);
           }
         },
+      },
+      {
+        id: 'save-file-as',
+        label: 'File: Simpan Berkas Aktif Sebagai...',
+        shortcut: 'Ctrl+Shift+S',
+        onExecute: () => void handleSaveAs(),
       },
       {
         id: 'close-tab',
@@ -2036,6 +2860,12 @@ export function App() {
             ? 'Preferences: Ubah ke Save Manual (Ctrl+S)'
             : 'Preferences: Aktifkan Auto Save (800 ms)',
         onExecute: handleToggleSaveMode,
+      },
+      {
+        id: 'open-settings',
+        label: 'Preferences: Buka Pengaturan (Settings)',
+        shortcut: 'Ctrl+,',
+        onExecute: handleOpenSettings,
       },
       {
         id: 'toggle-sidebar',
@@ -2109,9 +2939,11 @@ export function App() {
       handleCopyActiveFilePath,
       handleCycleTheme,
       handleFocusExplorer,
+      handleOpenSettings,
       handleOpenContainingFolder,
       handleOpenSearchReplace,
       handleOpenWorkspace,
+      handleSaveAs,
       handleSaveTab,
       handleStepDiagnostic,
       handleToggleSaveMode,
@@ -2147,6 +2979,7 @@ export function App() {
         onToggleSideBar={() => setIsSideBarOpen((prev) => !prev)}
         onToggleBottomPanel={() => setIsBottomPanelOpen((prev) => !prev)}
         onOpenCommandPalette={() => setIsPaletteOpen(true)}
+        onOpenRecentProjects={() => setIsRecentProjectsOpen(true)}
         onCycleTheme={handleCycleTheme}
       />
 
@@ -2155,11 +2988,13 @@ export function App() {
           activeModule={activeModule}
           isSideBarOpen={isSideBarOpen}
           isBottomPanelOpen={isBottomPanelOpen}
+          isSettingsOpen={isSettingsOpen}
           gitChangeCount={gitChangeCount}
           onSelectModule={handleSelectActivityModule}
           onToggleTerminal={handleToggleTerminal}
           onOpenWorkspace={() => void handleOpenWorkspace()}
           onOpenCommandPalette={() => setIsPaletteOpen(true)}
+          onOpenSettings={handleOpenSettings}
         />
 
         {isSideBarOpen ? (
@@ -2194,9 +3029,6 @@ export function App() {
               fileTree={fileTree}
               activeFilePath={activeTabPath}
               outlineSymbols={activeSymbols}
-              saveMode={saveMode}
-              settings={settings}
-              onSaveSettings={handleSaveSettings}
               clipboard={explorerClipboard}
               createRequest={createRequest}
               focusNonce={explorerFocusNonce}
@@ -2210,7 +3042,6 @@ export function App() {
                 if (!activeTabPath) return;
                 void handleJumpToLocation(activeTabPath, line, column);
               }}
-              onChangeSaveMode={handleSaveModeChange}
               onCreateFile={handleCreateFile}
               onCreateDirectory={handleCreateDirectory}
               onRenameEntry={handleRenameEntry}
@@ -2237,6 +3068,13 @@ export function App() {
             symbols={activeSymbols}
             jumpTarget={jumpTarget}
             actionRequest={editorActionRequest}
+            editorNotice={editorNotice}
+            pathMigrations={pathMigrations}
+            sessionRestore={sessionRestore}
+            onSessionPositionsChange={handleSessionPositionsChange}
+            onDismissEditorNotice={(id) =>
+              setEditorNotice((current) => (current?.id === id ? null : current))
+            }
             onSelectTab={setActiveTabPath}
             onCloseTab={handleCloseTab}
             onCloseOtherTabs={handleCloseOtherTabs}
@@ -2306,6 +3144,24 @@ export function App() {
         actions={paletteActions}
         onClose={() => setIsPaletteOpen(false)}
       />
+
+      {isSettingsOpen ? (
+        <SettingsModal
+          settings={settings}
+          saveMode={saveMode}
+          onChangeSaveMode={handleSaveModeChange}
+          onSaveSettings={handleSaveSettings}
+          onClose={() => setIsSettingsOpen(false)}
+        />
+      ) : null}
+
+      {isRecentProjectsOpen ? (
+        <RecentProjectsModal
+          feedbackMessage={recentProjectFeedback}
+          onOpenProject={handleOpenRecentProject}
+          onClose={() => setIsRecentProjectsOpen(false)}
+        />
+      ) : null}
     </div>
   );
 }

@@ -1,18 +1,28 @@
 use crate::lsp::LspManager;
 use crate::pty::PtySession;
+use crate::recent_projects;
 use crate::settings::SettingsStore;
 use crate::tree_sitter_outline::TreeSitterManager;
 use crate::watcher::{set_workspace_watcher, take_workspace_watcher, WorkspaceWatcher};
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::fs;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Mutex;
+use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 const MAX_TREE_DEPTH: usize = 8;
 pub(crate) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const SAVE_TEMP_FILE_PREFIX: &str = ".studiohook-tmp-";
+static SAVE_TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub(crate) const IGNORED_DIRS: &[&str] = &[
     ".git",
     "node_modules",
@@ -64,6 +74,21 @@ pub struct FileDocument {
     pub name: String,
     pub language: String,
     pub content: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveAsSelection {
+    pub path: String,
+    pub workspace_path: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedFile {
+    pub path: String,
+    pub name: String,
+    pub language: String,
 }
 
 #[derive(Default)]
@@ -177,6 +202,239 @@ pub(crate) fn to_relative_posix(root: &Path, target: &Path) -> Result<String, Co
         }
     }
     Ok(parts.join("/"))
+}
+
+fn validate_file_size(byte_len: u64) -> Result<(), CommandError> {
+    if byte_len > MAX_FILE_BYTES {
+        return Err(CommandError::new(
+            "FILE_TOO_LARGE",
+            "Ukuran berkas melebihi batas 2 MiB untuk editor.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_content_size(content: &str) -> Result<(), CommandError> {
+    validate_file_size(content.len() as u64)
+}
+
+fn canonical_workspace_root(root: &Path) -> Result<PathBuf, CommandError> {
+    fs::canonicalize(root)
+        .map_err(|_| CommandError::new("INVALID_PATH", "Workspace tidak dapat diakses."))
+}
+
+fn relative_posix_utf8(root: &Path, target: &Path) -> Result<String, CommandError> {
+    let relative = target.strip_prefix(root).map_err(|_| {
+        CommandError::new(
+            "OUTSIDE_WORKSPACE",
+            "Target harus berada di dalam workspace aktif.",
+        )
+    })?;
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str().ok_or_else(|| {
+                CommandError::new("INVALID_PATH", "Nama target harus menggunakan UTF-8.")
+            })?),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CommandError::new(
+                    "INVALID_PATH",
+                    "Jalur target tidak valid.",
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(CommandError::new(
+            "INVALID_PATH",
+            "Target harus berupa nama berkas di dalam workspace.",
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+fn validate_save_target_metadata(target: &Path) -> Result<Option<u32>, CommandError> {
+    match fs::symlink_metadata(target) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(CommandError::new(
+                    "INVALID_PATH",
+                    "Target harus berupa berkas biasa, bukan tautan atau direktori.",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                Ok(Some(metadata.mode() & 0o7777))
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(None)
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(CommandError::new(
+            "IO_ERROR",
+            "Gagal memeriksa berkas tujuan.",
+        )),
+    }
+}
+
+fn resolve_save_target(root: &Path, raw_path: &str) -> Result<(PathBuf, String), CommandError> {
+    let relative = validate_relative_subpath(raw_path).map_err(|error| {
+        if error.code == "ACCESS_DENIED" {
+            CommandError::new(
+                "OUTSIDE_WORKSPACE",
+                "Target harus berada di dalam workspace aktif.",
+            )
+        } else {
+            error
+        }
+    })?;
+    let canonical_root = canonical_workspace_root(root)?;
+    let candidate = canonical_root.join(relative);
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| CommandError::new("INVALID_PATH", "Folder induk target tidak valid."))?;
+    let canonical_parent = fs::canonicalize(parent)
+        .map_err(|_| CommandError::new("INVALID_PATH", "Folder induk target tidak ditemukan."))?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(CommandError::new(
+            "OUTSIDE_WORKSPACE",
+            "Target harus berada di dalam workspace aktif.",
+        ));
+    }
+    let file_name = candidate
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| CommandError::new("INVALID_PATH", "Nama target tidak valid."))?;
+    let canonical_target = canonical_parent.join(file_name);
+    validate_save_target_metadata(&canonical_target)?;
+    let normalized_path = relative_posix_utf8(&canonical_root, &canonical_target)?;
+    Ok((canonical_target, normalized_path))
+}
+
+fn selected_save_path_to_relative(root: &Path, selected: &Path) -> Result<String, CommandError> {
+    if !selected.is_absolute() {
+        return Err(CommandError::new(
+            "INVALID_PATH",
+            "Dialog menghasilkan jalur target yang tidak valid.",
+        ));
+    }
+    let file_name = selected
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| CommandError::new("INVALID_PATH", "Nama target tidak valid."))?;
+    let parent = selected
+        .parent()
+        .ok_or_else(|| CommandError::new("INVALID_PATH", "Folder induk target tidak valid."))?;
+    let canonical_root = canonical_workspace_root(root)?;
+    let canonical_parent = fs::canonicalize(parent)
+        .map_err(|_| CommandError::new("INVALID_PATH", "Folder induk target tidak ditemukan."))?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(CommandError::new(
+            "OUTSIDE_WORKSPACE",
+            "Target harus berada di dalam workspace aktif.",
+        ));
+    }
+    let canonical_target = canonical_parent.join(file_name);
+    validate_save_target_metadata(&canonical_target)?;
+    relative_posix_utf8(&canonical_root, &canonical_target)
+}
+
+struct TempFileCleanup {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn write_file_atomically(target: &Path, content: &[u8]) -> Result<(), CommandError> {
+    validate_file_size(content.len() as u64)?;
+    write_file_atomically_with(target, |temp_file| temp_file.write_all(content))
+}
+
+fn write_file_atomically_with(
+    target: &Path,
+    write_contents: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<(), CommandError> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| CommandError::new("INVALID_PATH", "Folder induk target tidak valid."))?;
+    let existing_mode = validate_save_target_metadata(target)?;
+
+    let mut opened_temp = None;
+    for _ in 0..32 {
+        let counter = SAVE_TEMP_FILE_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let temp_name = format!(
+            "{SAVE_TEMP_FILE_PREFIX}{}-{counter}.tmp",
+            std::process::id()
+        );
+        let temp_path = parent.join(temp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => {
+                opened_temp = Some((temp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                return Err(CommandError::new(
+                    "IO_ERROR",
+                    "Gagal menyiapkan berkas sementara untuk penyimpanan.",
+                ));
+            }
+        }
+    }
+
+    let (temp_path, mut temp_file) = opened_temp.ok_or_else(|| {
+        CommandError::new(
+            "IO_ERROR",
+            "Gagal membuat berkas sementara untuk penyimpanan.",
+        )
+    })?;
+    let mut cleanup = TempFileCleanup::new(temp_path.clone());
+
+    write_contents(&mut temp_file)
+        .map_err(|_| CommandError::new("IO_ERROR", "Gagal menulis berkas sementara."))?;
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        temp_file
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|_| CommandError::new("IO_ERROR", "Gagal mempertahankan izin berkas."))?;
+    }
+    #[cfg(not(unix))]
+    let _ = existing_mode;
+    temp_file
+        .sync_all()
+        .map_err(|_| CommandError::new("IO_ERROR", "Gagal menyinkronkan berkas sementara."))?;
+    drop(temp_file);
+
+    fs::rename(&temp_path, target)
+        .map_err(|_| CommandError::new("IO_ERROR", "Gagal menyimpan perubahan berkas."))?;
+    cleanup.disarm();
+    Ok(())
 }
 
 pub(crate) fn validate_relative_subpath(raw_path: &str) -> Result<PathBuf, CommandError> {
@@ -358,6 +616,57 @@ pub(crate) fn get_locked_workspace_root(state: &AppState) -> Result<PathBuf, Com
         .ok_or_else(|| CommandError::new("NO_WORKSPACE", "Belum ada folder workspace yang dibuka."))
 }
 
+async fn activate_workspace_root(
+    app: &tauri::AppHandle,
+    state: &tauri::State<'_, AppState>,
+    canonical_root: PathBuf,
+) -> Result<WorkspaceRoot, CommandError> {
+    let name = canonical_root
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "workspace".to_string());
+    let path_string = canonical_root.to_string_lossy().to_string();
+
+    let watcher_app = app.clone();
+    let watcher_root = canonical_root.clone();
+    let watcher = tauri::async_runtime::spawn_blocking(move || {
+        WorkspaceWatcher::start(watcher_app, watcher_root)
+    })
+    .await
+    .map_err(|_| CommandError::new("WATCHER_ERROR", "Gagal memulai pemantau workspace."))??;
+    if let Some(previous) = take_workspace_watcher(state) {
+        tauri::async_runtime::spawn_blocking(move || previous.stop())
+            .await
+            .map_err(|_| {
+                CommandError::new(
+                    "WATCHER_ERROR",
+                    "Gagal menghentikan pemantau workspace lama.",
+                )
+            })?;
+    }
+    set_workspace_watcher(state, watcher);
+
+    if let Ok(mut ts_guard) = state.tree_sitter.lock() {
+        ts_guard.clear();
+    }
+    if let Ok(mut lsp_guard) = state.lsp.lock() {
+        lsp_guard.stop_all();
+    }
+
+    {
+        let mut guard = state.workspace_root.lock().map_err(|_| {
+            CommandError::new("STATE_LOCK_ERROR", "Gagal menyimpan state workspace.")
+        })?;
+        *guard = Some(canonical_root);
+    }
+
+    Ok(WorkspaceRoot {
+        name,
+        path: path_string,
+    })
+}
+
 #[tauri::command]
 pub async fn open_workspace_folder(
     app: tauri::AppHandle,
@@ -378,62 +687,150 @@ pub async fn open_workspace_folder(
         .into_path()
         .map_err(|_| CommandError::new("INVALID_PATH", "Folder yang dipilih tidak valid."))?;
 
-    let canonical_root = fs::canonicalize(&raw_path).map_err(|_| {
-        CommandError::new("INVALID_PATH", "Folder yang dipilih tidak dapat diakses.")
-    })?;
-
-    if !canonical_root.is_dir() {
-        return Err(CommandError::new(
-            "INVALID_PATH",
-            "Target yang dipilih bukan direktori.",
-        ));
-    }
-
-    let name = canonical_root
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "workspace".to_string());
-
-    let path_string = canonical_root.to_string_lossy().to_string();
-
-    let watcher_app = app.clone();
-    let watcher_root = canonical_root.clone();
-    let watcher = tauri::async_runtime::spawn_blocking(move || {
-        WorkspaceWatcher::start(watcher_app, watcher_root)
+    let path_for_validation = raw_path.clone();
+    let canonical_root = tauri::async_runtime::spawn_blocking(move || {
+        recent_projects::validate_workspace_directory(&path_for_validation)
     })
     .await
-    .map_err(|_| CommandError::new("WATCHER_ERROR", "Gagal memulai pemantau workspace."))??;
-    if let Some(previous) = take_workspace_watcher(&state) {
-        tauri::async_runtime::spawn_blocking(move || previous.stop())
+    .map_err(|_| CommandError::new("INVALID_PATH", "Folder yang dipilih tidak dapat diakses."))??;
+
+    activate_workspace_root(&app, &state, canonical_root)
+        .await
+        .map(Some)
+}
+
+fn ensure_workspace_matches(state: &AppState, expected_root: &Path) -> Result<(), CommandError> {
+    let current_root = get_locked_workspace_root(state).map_err(|error| {
+        if error.code == "NO_WORKSPACE" {
+            CommandError::new(
+                "WORKSPACE_CHANGED",
+                "Workspace berubah saat dialog terbuka.",
+            )
+        } else {
+            error
+        }
+    })?;
+    let canonical_current = canonical_workspace_root(&current_root)?;
+    if canonical_current != expected_root {
+        return Err(CommandError::new(
+            "WORKSPACE_CHANGED",
+            "Workspace berubah saat dialog terbuka.",
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn pick_save_as_path(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    default_name: Option<String>,
+) -> Result<Option<SaveAsSelection>, CommandError> {
+    let root = get_locked_workspace_root(&state)?;
+    let canonical_root =
+        tauri::async_runtime::spawn_blocking(move || canonical_workspace_root(&root))
             .await
-            .map_err(|_| {
-                CommandError::new(
-                    "WATCHER_ERROR",
-                    "Gagal menghentikan pemantau workspace lama.",
-                )
-            })?;
-    }
-    set_workspace_watcher(&state, watcher);
+            .map_err(|_| CommandError::new("INVALID_PATH", "Workspace tidak dapat diakses."))??;
 
-    if let Ok(mut ts_guard) = state.tree_sitter.lock() {
-        ts_guard.clear();
-    }
-    if let Ok(mut lsp_guard) = state.lsp.lock() {
-        lsp_guard.stop_all();
-    }
+    let safe_default_name = default_name
+        .as_deref()
+        .and_then(|name| Path::new(name).file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let dialog_app = app.clone();
+    let dialog_root = canonical_root.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = dialog_app
+            .dialog()
+            .file()
+            .set_directory(&dialog_root)
+            .set_title("Simpan Berkas Sebagai");
+        if let Some(name) = safe_default_name {
+            dialog = dialog.set_file_name(name);
+        }
+        if let Some(window) = dialog_app.get_webview_window("main") {
+            dialog = dialog.set_parent(&window);
+        }
+        dialog.blocking_save_file()
+    })
+    .await
+    .map_err(|_| CommandError::new("DIALOG_ERROR", "Gagal menjalankan dialog simpan."))?;
 
-    {
-        let mut guard = state.workspace_root.lock().map_err(|_| {
-            CommandError::new("STATE_LOCK_ERROR", "Gagal menyimpan state workspace.")
-        })?;
-        *guard = Some(canonical_root);
-    }
+    ensure_workspace_matches(&state, &canonical_root)?;
+    let Some(picked) = picked else {
+        return Ok(None);
+    };
+    let selected = picked
+        .into_path()
+        .map_err(|_| CommandError::new("INVALID_PATH", "Target simpan tidak valid."))?;
+    let validation_root = canonical_root.clone();
+    let relative_path = tauri::async_runtime::spawn_blocking(move || {
+        selected_save_path_to_relative(&validation_root, &selected)
+    })
+    .await
+    .map_err(|_| CommandError::new("INVALID_PATH", "Target simpan tidak dapat diakses."))??;
 
-    Ok(Some(WorkspaceRoot {
-        name,
-        path: path_string,
+    Ok(Some(SaveAsSelection {
+        path: relative_path,
+        workspace_path: canonical_root.to_string_lossy().into_owned(),
     }))
+}
+
+#[tauri::command]
+pub async fn save_file_as(
+    state: tauri::State<'_, AppState>,
+    workspace_path: String,
+    file_path: String,
+    content: String,
+) -> Result<SavedFile, CommandError> {
+    validate_content_size(&content)?;
+    let root = get_locked_workspace_root(&state)?;
+    let canonical_root =
+        tauri::async_runtime::spawn_blocking(move || canonical_workspace_root(&root))
+            .await
+            .map_err(|_| CommandError::new("INVALID_PATH", "Workspace tidak dapat diakses."))??;
+    if canonical_root.to_string_lossy() != workspace_path {
+        return Err(CommandError::new(
+            "WORKSPACE_CHANGED",
+            "Workspace berubah saat dialog terbuka.",
+        ));
+    }
+    let write_root = canonical_root.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let (target, normalized_path) = resolve_save_target(&write_root, &file_path)?;
+        write_file_atomically(&target, content.as_bytes())?;
+        let name = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| CommandError::new("INVALID_PATH", "Nama target tidak valid."))?
+            .to_owned();
+        let language = detect_language(&target);
+        Ok(SavedFile {
+            path: normalized_path,
+            name,
+            language,
+        })
+    })
+    .await
+    .map_err(|_| CommandError::new("IO_ERROR", "Gagal menyimpan berkas."))?
+}
+
+#[tauri::command]
+pub async fn open_recent_project(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    project_path: String,
+) -> Result<WorkspaceRoot, CommandError> {
+    let validation_app = app.clone();
+    let canonical_root = tauri::async_runtime::spawn_blocking(move || {
+        recent_projects::validate_recent_project(&validation_app, &project_path)
+    })
+    .await
+    .map_err(|_| CommandError::new("INVALID_PATH", "Folder proyek tidak dapat diakses."))??;
+
+    activate_workspace_root(&app, &state, canonical_root).await
 }
 
 #[tauri::command]
@@ -505,12 +902,7 @@ pub async fn read_file_content(
             ));
         }
 
-        if metadata.len() > MAX_FILE_BYTES {
-            return Err(CommandError::new(
-                "FILE_TOO_LARGE",
-                "Ukuran berkas melebihi batas 2 MB untuk editor.",
-            ));
-        }
+        validate_file_size(metadata.len())?;
 
         let content = fs::read_to_string(&canonical_file).map_err(|_| {
             CommandError::new("INVALID_ENCODING", "Berkas bukan teks UTF-8 yang valid.")
@@ -541,39 +933,12 @@ pub async fn write_file_content(
     file_path: String,
     content: String,
 ) -> Result<(), CommandError> {
+    validate_content_size(&content)?;
     let allowed_root = get_locked_workspace_root(&state)?;
-    let rel_path = validate_relative_subpath(&file_path)?;
 
     tauri::async_runtime::spawn_blocking(move || {
-        let candidate = allowed_root.join(&rel_path);
-        let parent = candidate.parent().ok_or_else(|| {
-            CommandError::new("INVALID_PATH", "Direktori induk berkas tidak valid.")
-        })?;
-
-        let canonical_parent = fs::canonicalize(parent).map_err(|_| {
-            CommandError::new("FILE_NOT_FOUND", "Direktori tujuan tidak ditemukan.")
-        })?;
-
-        if !canonical_parent.starts_with(&allowed_root) {
-            return Err(CommandError::new(
-                "ACCESS_DENIED",
-                "Penulisan berkas di luar workspace ditolak.",
-            ));
-        }
-
-        if candidate.exists() {
-            let canonical_target = fs::canonicalize(&candidate)
-                .map_err(|_| CommandError::new("IO_ERROR", "Gagal memverifikasi berkas tujuan."))?;
-            if !canonical_target.starts_with(&allowed_root) {
-                return Err(CommandError::new(
-                    "ACCESS_DENIED",
-                    "Penulisan melalui tautan di luar workspace ditolak.",
-                ));
-            }
-        }
-
-        fs::write(&candidate, content.as_bytes())
-            .map_err(|_| CommandError::new("IO_ERROR", "Gagal menyimpan perubahan berkas."))
+        let (target, _) = resolve_save_target(&allowed_root, &file_path)?;
+        write_file_atomically(&target, content.as_bytes())
     })
     .await
     .map_err(|_| CommandError::new("IO_ERROR", "Gagal menyimpan berkas."))?
@@ -896,4 +1261,183 @@ pub async fn open_containing_folder(
     })
     .await
     .map_err(|_| CommandError::new("IO_ERROR", "Gagal membuka folder di sistem."))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default();
+            let path = std::env::temp_dir().join(format!(
+                "studiohook-save-test-{}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("temporary test directory should be created");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn save_target_rejects_outside_workspace_without_exposing_root_path() {
+        let workspace = TestDirectory::new();
+        let error = resolve_save_target(workspace.path(), "../outside/file.rs")
+            .expect_err("parent traversal should be rejected");
+
+        assert_eq!(error.code, "OUTSIDE_WORKSPACE");
+        assert!(!error
+            .message
+            .contains(workspace.path().to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn save_target_rejects_missing_parent_and_directory_targets() {
+        let workspace = TestDirectory::new();
+        fs::create_dir(workspace.path().join("folder"))
+            .expect("test target directory should be created");
+
+        let missing_parent = resolve_save_target(workspace.path(), "missing/file.rs")
+            .expect_err("missing parent should be rejected");
+        let directory = resolve_save_target(workspace.path(), "folder")
+            .expect_err("directory target should be rejected");
+
+        assert_eq!(missing_parent.code, "INVALID_PATH");
+        assert_eq!(directory.code, "INVALID_PATH");
+        assert!(resolve_save_target(workspace.path(), "new.rs").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_target_rejects_live_and_dangling_symlinks() {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::symlink;
+
+        let workspace = TestDirectory::new();
+        let outside = TestDirectory::new();
+        fs::write(outside.path().join("external.rs"), "outside")
+            .expect("outside target should be created");
+        symlink(
+            outside.path().join("external.rs"),
+            workspace.path().join("live-link.rs"),
+        )
+        .expect("live symlink should be created");
+        symlink(
+            workspace.path().join("missing.rs"),
+            workspace.path().join("dangling-link.rs"),
+        )
+        .expect("dangling symlink should be created");
+
+        let live = resolve_save_target(workspace.path(), "live-link.rs")
+            .expect_err("live symlink should be rejected");
+        let dangling = resolve_save_target(workspace.path(), "dangling-link.rs")
+            .expect_err("dangling symlink should be rejected");
+        let non_utf8_name = std::ffi::OsString::from_vec(vec![b'f', 0xff]);
+        let non_utf8_target = workspace.path().join(non_utf8_name);
+        let non_utf8 = selected_save_path_to_relative(workspace.path(), &non_utf8_target)
+            .expect_err("non-UTF-8 target should be rejected");
+
+        assert_eq!(live.code, "INVALID_PATH");
+        assert_eq!(dangling.code, "INVALID_PATH");
+        assert_eq!(non_utf8.code, "INVALID_PATH");
+    }
+
+    #[test]
+    fn file_reads_and_writes_reject_content_over_two_mibibytes_by_utf8_bytes() {
+        let too_large_utf8 = "é".repeat(MAX_FILE_BYTES as usize / 2 + 1);
+        assert_eq!(too_large_utf8.len() as u64, MAX_FILE_BYTES + 2);
+        assert_eq!(
+            validate_content_size(&too_large_utf8)
+                .expect_err("oversized UTF-8 content should be rejected")
+                .code,
+            "FILE_TOO_LARGE"
+        );
+
+        let workspace = TestDirectory::new();
+        let too_large_target = workspace.path().join("oversized-save.txt");
+        assert_eq!(
+            write_file_atomically(&too_large_target, too_large_utf8.as_bytes())
+                .expect_err("oversized save should be rejected before temp creation")
+                .code,
+            "FILE_TOO_LARGE"
+        );
+        assert!(!too_large_target.exists());
+
+        let large_file = workspace.path().join("large.txt");
+        fs::write(&large_file, vec![b'x'; MAX_FILE_BYTES as usize + 1])
+            .expect("oversized test file should be written");
+        let file_size = fs::metadata(&large_file)
+            .expect("test file metadata should be available")
+            .len();
+        assert_eq!(
+            validate_file_size(file_size)
+                .expect_err("oversized file read should be rejected")
+                .code,
+            "FILE_TOO_LARGE"
+        );
+        assert!(validate_file_size(MAX_FILE_BYTES).is_ok());
+    }
+
+    #[test]
+    fn atomic_write_replaces_file_and_cleans_temp_after_write_failure() {
+        let workspace = TestDirectory::new();
+        let target = workspace.path().join("script.sh");
+        fs::write(&target, "old content").expect("old target should be written");
+        #[cfg(unix)]
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
+            .expect("executable permission should be set");
+
+        write_file_atomically(&target, b"new content").expect("atomic replacement should succeed");
+
+        assert_eq!(
+            fs::read_to_string(&target).expect("target should be readable"),
+            "new content"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&target)
+                .expect("target metadata should be available")
+                .mode()
+                & 0o7777,
+            0o755
+        );
+        assert!(fs::read_dir(workspace.path())
+            .expect("workspace should be readable")
+            .all(|entry| !entry
+                .expect("directory entry should be readable")
+                .file_name()
+                .to_string_lossy()
+                .starts_with(SAVE_TEMP_FILE_PREFIX)));
+
+        let failed_target = workspace.path().join("failed.txt");
+        let failed_write = write_file_atomically_with(&failed_target, |_| {
+            Err(std::io::Error::other("simulated write failure"))
+        })
+        .expect_err("failed temp write should return an error");
+        assert_eq!(failed_write.code, "IO_ERROR");
+        assert!(!failed_target.exists());
+        assert!(fs::read_dir(workspace.path())
+            .expect("workspace should be readable after failed write")
+            .all(|entry| !entry
+                .expect("directory entry should be readable")
+                .file_name()
+                .to_string_lossy()
+                .starts_with(SAVE_TEMP_FILE_PREFIX)));
+    }
 }

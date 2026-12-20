@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Frontend build output
+dist/
+dist-ssr/
+
+# Rust & Tauri build output
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Environment & local secrets
+.env
+.env.*
+
+# Editor & OS files
+.DS_Store
+*.swp
