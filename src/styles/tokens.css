@@ -677,6 +677,7 @@ textarea:focus-visible {
 
 /* Source Control (Git) Panel */
 .git-branch-bar {
+  position: relative;
   height: 28px;
   min-height: 28px;
   padding: 0 12px;
@@ -685,6 +686,15 @@ textarea:focus-visible {
   border-bottom: 1px solid var(--border-color);
   background-color: var(--surface-sidebar);
 }
+
+.git-branch-trigger { border: 0; background: transparent; cursor: pointer; text-align: left; min-height: 28px; font-size: 13px; }
+.git-branch-menu { position: absolute; z-index: 30; top: 27px; left: 8px; right: 8px; padding: 5px; max-height: 320px; overflow: auto; background: var(--surface-chrome); border: 1px solid var(--border-color); box-shadow: 0 6px 18px rgba(0,0,0,.3); }
+.git-branch-menu > button, .git-branch-create button { display: block; width: 100%; min-height: 30px; padding: 5px 8px; text-align: left; color: var(--gb-fg); background: transparent; font-size: 13px; }
+.git-branch-menu > button:hover, .git-branch-menu > button:focus-visible, .git-branch-create button:hover { background: var(--surface-hover); }
+.git-branch-create { display: flex; gap: 5px; border-top: 1px solid var(--border-color); padding-top: 5px; margin-top: 4px; }
+.git-branch-create input { min-width: 0; flex: 1; color: var(--gb-fg); background: var(--surface-editor); border: 1px solid var(--border-color); padding: 5px 7px; font-size: 13px; }
+.git-branch-create button { width: auto; }
+@media (prefers-reduced-motion: reduce) { .git-branch-menu, .git-branch-menu button { transition: none; } }
 
 .git-branch-label {
   display: inline-flex;
@@ -1530,6 +1540,23 @@ textarea:focus-visible {
   background-color: var(--surface-editor);
 }
 
+.editor-area { position: relative; }
+.editor-area.is-split { display: flex; flex-direction: column; }
+.editor-area.is-split.split-horizontal { flex-direction: row; }
+.split-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.editor-area.is-split > .split-pane + .split-pane { border-left: 1px solid var(--border-color); }
+.editor-area.is-split.split-vertical > .split-pane + .split-pane { border-left: 0; border-top: 1px solid var(--border-color); }
+.split-pane.is-focused > .editor-tabs { box-shadow: inset 0 2px 0 var(--rh-orange); }
+.split-empty { align-items: center; justify-content: center; gap: 10px; color: var(--gb-fg-muted); font-size: 13px; }
+.split-empty button { min-height: 26px; color: var(--gb-fg); background: var(--surface-chrome); }
+.split-toolbar { position: absolute; z-index: 20; top: 4px; right: 8px; }
+.split-menu-trigger { width: 27px; height: 27px; display: inline-flex; align-items: center; justify-content: center; color: var(--gb-fg-muted); background: transparent; border-radius: 4px; }
+.split-menu-trigger:hover, .split-menu-trigger:focus-visible { color: var(--gb-fg); background: var(--surface-hover); }
+.split-menu { position: absolute; top: 30px; right: 0; min-width: 180px; padding: 4px; background: var(--surface-chrome); border: 1px solid var(--border-color); box-shadow: 0 5px 18px rgba(0,0,0,.35); }
+.split-menu button { width: 100%; min-height: 30px; padding: 0 9px; text-align: left; color: var(--gb-fg); background: transparent; font-size: 13px; }
+.split-menu button:hover, .split-menu button:focus-visible { background: var(--surface-hover); }
+@media (prefers-reduced-motion: reduce) { .split-menu, .split-menu-trigger { transition: none; } }
+
 .editor-tabs {
   height: 35px;
   min-height: 35px;
@@ -2005,6 +2032,16 @@ textarea:focus-visible {
   display: flex;
   flex-direction: column;
 }
+
+.terminal-session-tabs { display: flex; min-height: 32px; gap: 2px; padding: 2px 6px; overflow-x: auto; background: var(--surface-chrome); border-bottom: 1px solid var(--border-color); font-size: 13px; }
+.terminal-session-tab { display: inline-flex; align-items: center; background: var(--surface-sidebar); color: var(--gb-fg-muted); }
+.terminal-session-tab.is-active { color: var(--gb-fg-bright); box-shadow: inset 0 2px 0 var(--rh-orange); }
+.terminal-session-tab button { min-height: 27px; padding: 0 8px; color: inherit; background: transparent; font-size: 13px; }
+.terminal-split { flex-direction: row; }
+.terminal-pane { flex: 1; min-width: 0; min-height: 0; display: flex; }
+.terminal-pane + .terminal-pane { border-left: 1px solid var(--border-color); }
+.terminal-pane > span { align-self: center; margin: auto; color: var(--gb-fg-muted); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { .terminal-session-tab, .terminal-session-tab button { transition: none; } }
 
 .xterm-host {
   flex: 1;

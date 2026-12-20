@@ -221,6 +221,8 @@ export interface GitStatusSummary {
   truncated: boolean;
 }
 
+export interface GitBranchInfo { name: string; isCurrent: boolean }
+
 export type WorkspaceFsChange =
   | { kind: 'created'; path: string }
   | { kind: 'modified'; path: string }
@@ -549,6 +551,21 @@ export async function getGitStatus(): Promise<GitStatusSummary> {
   return invoke<GitStatusSummary>('get_git_status');
 }
 
+export async function gitListBranches(): Promise<GitBranchInfo[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<GitBranchInfo[]>('git_list_branches');
+}
+
+export async function gitCreateBranch(name: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('git_create_branch', { name });
+}
+
+export async function gitCheckoutBranch(name: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('git_checkout_branch', { name });
+}
+
 export async function gitInitRepo(): Promise<void> {
   if (!isTauriRuntime()) {
     return;
@@ -611,44 +628,49 @@ export async function gitDiscardFile(
   await invoke<void>('git_discard_file', { filePath, untracked });
 }
 
-export async function spawnPty(cols: number, rows: number): Promise<void> {
+export async function spawnPty(terminalId: string, cols: number, rows: number): Promise<void> {
   if (!isTauriRuntime()) {
     return;
   }
-  await invoke<void>('spawn_pty', { cols, rows });
+  await invoke<void>('spawn_pty', { terminalId, cols, rows });
 }
 
-export async function writePty(data: string): Promise<void> {
+export async function writePty(terminalId: string, data: string): Promise<void> {
   if (!isTauriRuntime()) {
     return;
   }
-  await invoke<void>('write_pty', { data });
+  await invoke<void>('write_pty', { terminalId, data });
 }
 
-export async function resizePty(cols: number, rows: number): Promise<void> {
+export async function resizePty(terminalId: string, cols: number, rows: number): Promise<void> {
   if (!isTauriRuntime()) {
     return;
   }
-  await invoke<void>('resize_pty', { cols, rows });
+  await invoke<void>('resize_pty', { terminalId, cols, rows });
+}
+
+export async function killPty(terminalId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('kill_pty', { terminalId });
 }
 
 export async function onPtyOutput(
-  callback: (chunk: string) => void,
+  callback: (event: { terminalId: string; data: string }) => void,
 ): Promise<() => void> {
   if (!isTauriRuntime()) {
     return () => {};
   }
-  return listen<string>('pty-output', (event) => {
+  return listen<{ terminalId: string; data: string }>('pty-output', (event) => {
     callback(event.payload);
   });
 }
 
-export async function onPtyExit(callback: () => void): Promise<() => void> {
+export async function onPtyExit(callback: (event: { terminalId: string }) => void): Promise<() => void> {
   if (!isTauriRuntime()) {
     return () => {};
   }
-  return listen('pty-exit', () => {
-    callback();
+  return listen<{ terminalId: string }>('pty-exit', (event) => {
+    callback(event.payload);
   });
 }
 

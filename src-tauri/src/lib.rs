@@ -10,14 +10,15 @@ mod watcher;
 mod workspace;
 
 use git::{
-    get_git_status, git_commit, git_discard_file, git_get_diff, git_init_repo, git_stage_all,
-    git_stage_file, git_unstage_all, git_unstage_file,
+    get_git_status, git_checkout_branch, git_commit, git_create_branch, git_discard_file,
+    git_get_diff, git_init_repo, git_list_branches, git_stage_all, git_stage_file, git_unstage_all,
+    git_unstage_file,
 };
 use lsp::{
     lsp_completion, lsp_definition, lsp_did_change, lsp_did_close, lsp_did_open, lsp_did_save,
     lsp_hover, lsp_stop_all,
 };
-use pty::{kill_pty_session, resize_pty, spawn_pty, write_pty};
+use pty::{kill_pty, kill_pty_session, resize_pty, spawn_pty, write_pty};
 use recent_projects::{
     clear_recent_projects, get_recent_projects, record_active_workspace, remove_recent_project,
 };
@@ -98,6 +99,9 @@ pub fn run() {
             search_in_workspace,
             replace_in_workspace,
             get_git_status,
+            git_list_branches,
+            git_create_branch,
+            git_checkout_branch,
             git_init_repo,
             git_stage_file,
             git_unstage_file,
@@ -118,7 +122,8 @@ pub fn run() {
             lsp_stop_all,
             spawn_pty,
             write_pty,
-            resize_pty
+            resize_pty,
+            kill_pty
         ])
         .build(tauri::generate_context!())
         .expect("error while building StudioHook application");

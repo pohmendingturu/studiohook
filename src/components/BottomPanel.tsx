@@ -1,12 +1,10 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import {
   AlertCircle,
   AlertTriangle,
-  Eraser,
   Info,
-  RotateCcw,
   Terminal as TerminalIcon,
   X,
 } from 'lucide-react';
@@ -18,6 +16,7 @@ import {
   resizePty,
   spawnPty,
   writePty,
+  killPty,
 } from '../lib/ipc';
 import { ThemePreference } from './TitleBar';
 
@@ -55,383 +54,44 @@ function severityOrder(severity: LspDiagnosticItem['severity']): number {
   }
 }
 
-function startTerminalProcess(term: Terminal): void {
-  void spawnPty(term.cols, term.rows).catch((error: unknown) => {
-    const message =
-      typeof error === 'object' &&
-      error !== null &&
-      'message' in error &&
-      typeof error.message === 'string'
-        ? error.message
-        : 'Gagal memulai shell terminal.';
-    term.writeln(`\r\n[${message}]`);
-  });
+function TerminalSessionView({ id, active, settings, theme, commandRequest }: { id: string; active: boolean; settings: AppSettings['terminal']; theme: ThemePreference; commandRequest: TerminalCommandRequest | null }) {
+  const host = useRef<HTMLDivElement | null>(null);
+  const terminal = useRef<Terminal | null>(null);
+  const fit = useRef<FitAddon | null>(null);
+  const lastCommand = useRef<number | null>(null);
+  useEffect(() => {
+    const element = host.current;
+    if (!element) return;
+    const term = new Terminal({ fontFamily: "'JetBrains Mono', 'Fira Code', monospace", fontSize: settings.fontSize, lineHeight: 1.4, cursorBlink: true, theme: { background: theme === 'gruvbox-hard' ? '#222425' : '#282828', foreground: '#ebdbb2', cursor: '#FF8C00' } });
+    const addon = new FitAddon(); term.loadAddon(addon); term.open(element); terminal.current = term; fit.current = addon;
+    let disposed = false; let offOutput: (() => void) | undefined; let offExit: (() => void) | undefined;
+    void onPtyOutput((event) => { if (!disposed && event.terminalId === id) term.write(event.data); }).then((off) => { if (disposed) off(); else offOutput = off; });
+    void onPtyExit((event) => { if (!disposed && event.terminalId === id) term.writeln('\\r\\n[Sesi shell selesai]'); }).then((off) => { if (disposed) off(); else offExit = off; });
+    const data = term.onData((value) => void writePty(id, value));
+    term.attachCustomKeyEventHandler((event) => { if (event.type === 'keydown' && event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'v') { event.preventDefault(); void navigator.clipboard.readText().then((text) => void writePty(id, text)).catch(() => {}); return false; } return true; });
+    const observer = new ResizeObserver(() => { if (!disposed && element.offsetParent !== null) { addon.fit(); void resizePty(id, term.cols, term.rows); } }); observer.observe(element);
+    addon.fit(); void spawnPty(id, term.cols, term.rows).catch(() => term.writeln('\\r\\n[Gagal memulai shell terminal.]'));
+    return () => { disposed = true; observer.disconnect(); data.dispose(); offOutput?.(); offExit?.(); term.dispose(); terminal.current = null; fit.current = null; void killPty(id); };
+  }, [id]);
+  useEffect(() => { const term = terminal.current; const addon = fit.current; if (!term || !addon) return; term.options.fontSize = settings.fontSize; term.options.theme = { ...term.options.theme, background: theme === 'gruvbox-hard' ? '#222425' : '#282828' }; if (active) { addon.fit(); void resizePty(id, term.cols, term.rows); term.focus(); } }, [active, id, settings.fontSize, theme]);
+  useEffect(() => { if (!active || !commandRequest || lastCommand.current === commandRequest.id) return; lastCommand.current = commandRequest.id; void writePty(id, `${commandRequest.command}\\r`); }, [active, commandRequest, id]);
+  return <div ref={host} className={`xterm-host${active ? '' : ' is-hidden'}`} />;
 }
 
-export function BottomPanel({
-  workspacePath,
-  themePreference,
-  terminalSettings,
-  activeTab,
-  diagnostics,
-  lspMessage,
-  commandRequest,
-  terminalFocusNonce,
-  onSelectTab,
-  onSelectDiagnostic,
-  onClosePanel,
-}: BottomPanelProps) {
-  const terminalContainerRef = useRef<HTMLDivElement | null>(null);
-  const terminalInstanceRef = useRef<Terminal | null>(null);
-  const fitAddonRef = useRef<FitAddon | null>(null);
-  const prevWorkspacePathRef = useRef<string | null>(workspacePath);
-  const lastCommandIdRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    const container = terminalContainerRef.current;
-    if (!container) return;
-
-    const term = new Terminal({
-      fontFamily: "'JetBrains Mono', 'Fira Code', 'Source Code Pro', monospace",
-      fontSize: terminalSettings.fontSize,
-      lineHeight: 1.4,
-      cursorBlink: true,
-      theme: {
-        background: themePreference === 'gruvbox-hard' ? '#222425' : '#282828',
-        foreground: '#ebdbb2',
-        cursor: '#FF8C00',
-        cursorAccent: '#1d2021',
-        selectionBackground: 'rgba(255, 140, 0, 0.25)',
-        black: '#1d2021',
-        red: '#fb4934',
-        green: '#b8bb26',
-        yellow: '#fabd2f',
-        blue: '#83a598',
-        magenta: '#d3869b',
-        cyan: '#8ec07c',
-        white: '#ebdbb2',
-        brightBlack: '#928374',
-        brightRed: '#fb4934',
-        brightGreen: '#b8bb26',
-        brightYellow: '#fabd2f',
-        brightBlue: '#83a598',
-        brightMagenta: '#d3869b',
-        brightCyan: '#8ec07c',
-        brightWhite: '#fbf1c7',
-      },
-    });
-
-    term.attachCustomKeyEventHandler((event) => {
-      if (event.type !== 'keydown') return true;
-      const key = event.key.toLowerCase();
-
-      if (event.ctrlKey && event.shiftKey && !event.altKey && key === 'c') {
-        const selection = term.getSelection();
-        if (selection) {
-          void navigator.clipboard.writeText(selection).catch(() => {});
-        }
-        event.preventDefault();
-        return false;
-      }
-
-      if (event.ctrlKey && event.shiftKey && !event.altKey && key === 'v') {
-        event.preventDefault();
-        void navigator.clipboard
-          .readText()
-          .then((text) => {
-            if (text) {
-              void writePty(text);
-            }
-          })
-          .catch(() => {});
-        return false;
-      }
-
-      return true;
-    });
-
-    const fitAddon = new FitAddon();
-    term.loadAddon(fitAddon);
-    term.open(container);
-    fitAddon.fit();
-
-    terminalInstanceRef.current = term;
-    fitAddonRef.current = fitAddon;
-
-    let isDisposed = false;
-    let unlistenOutput: (() => void) | null = null;
-    let unlistenExit: (() => void) | null = null;
-
-    void onPtyOutput((chunk: string) => {
-      if (!isDisposed) {
-        term.write(chunk);
-      }
-    }).then((fn) => {
-      if (isDisposed) {
-        fn();
-      } else {
-        unlistenOutput = fn;
-      }
-    });
-
-    void onPtyExit(() => {
-      if (!isDisposed) {
-        term.writeln('\r\n[Sesi shell selesai]');
-      }
-    }).then((fn) => {
-      if (isDisposed) {
-        fn();
-      } else {
-        unlistenExit = fn;
-      }
-    });
-
-    const dataDisposable = term.onData((data: string) => {
-      void writePty(data);
-    });
-
-    startTerminalProcess(term);
-
-    const resizeObserver = new ResizeObserver(() => {
-      if (isDisposed) return;
-      if (container.offsetParent === null) return;
-      fitAddon.fit();
-      void resizePty(term.cols, term.rows);
-    });
-    resizeObserver.observe(container);
-
-    return () => {
-      isDisposed = true;
-      resizeObserver.disconnect();
-      dataDisposable.dispose();
-      if (unlistenOutput) unlistenOutput();
-      if (unlistenExit) unlistenExit();
-      term.dispose();
-      terminalInstanceRef.current = null;
-      fitAddonRef.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    const term = terminalInstanceRef.current;
-    if (!term) return;
-    term.options.theme = {
-      ...term.options.theme,
-      background: themePreference === 'gruvbox-hard' ? '#222425' : '#282828',
-    };
-  }, [themePreference]);
-
-  useEffect(() => {
-    const term = terminalInstanceRef.current;
-    const container = terminalContainerRef.current;
-    const fitAddon = fitAddonRef.current;
-    if (!term || !container || !fitAddon) return;
-
-    term.options.fontSize = terminalSettings.fontSize;
-    if (container.offsetParent !== null) {
-      fitAddon.fit();
-      void resizePty(term.cols, term.rows);
-    }
-  }, [terminalSettings.fontSize]);
-
-  useEffect(() => {
-    if (prevWorkspacePathRef.current === workspacePath) return;
-    prevWorkspacePathRef.current = workspacePath;
-
-    const term = terminalInstanceRef.current;
-    const fitAddon = fitAddonRef.current;
-    if (!term || !fitAddon) return;
-    fitAddon.fit();
-    startTerminalProcess(term);
-  }, [workspacePath]);
-
-  useEffect(() => {
-    if (activeTab !== 'terminal') return;
-    const term = terminalInstanceRef.current;
-    const fitAddon = fitAddonRef.current;
-    if (!term || !fitAddon) return;
-    const timer = window.setTimeout(() => {
-      fitAddon.fit();
-      void resizePty(term.cols, term.rows);
-      term.focus();
-    }, 20);
-    return () => window.clearTimeout(timer);
-  }, [activeTab, terminalFocusNonce]);
-
-  useEffect(() => {
-    if (!commandRequest) return;
-    if (lastCommandIdRef.current === commandRequest.id) return;
-    lastCommandIdRef.current = commandRequest.id;
-
-    const timer = window.setTimeout(() => {
-      if (fitAddonRef.current && terminalInstanceRef.current) {
-        fitAddonRef.current.fit();
-        void resizePty(
-          terminalInstanceRef.current.cols,
-          terminalInstanceRef.current.rows,
-        );
-        terminalInstanceRef.current.focus();
-      }
-      void writePty(`${commandRequest.command}\r`);
-    }, 60);
-
-    return () => window.clearTimeout(timer);
-  }, [commandRequest]);
-
-  const sortedDiagnostics = useMemo(
-    () =>
-      [...diagnostics].sort((a, b) => {
-        const sevDiff = severityOrder(a.severity) - severityOrder(b.severity);
-        if (sevDiff !== 0) return sevDiff;
-        const pathDiff = a.filePath.localeCompare(b.filePath);
-        if (pathDiff !== 0) return pathDiff;
-        return a.startLine - b.startLine;
-      }),
-    [diagnostics],
-  );
-
-  const handleClearTerminal = () => {
-    const term = terminalInstanceRef.current;
-    if (!term) return;
-    term.clear();
-    term.focus();
-  };
-
-  const handleRestartTerminal = () => {
-    const term = terminalInstanceRef.current;
-    const fitAddon = fitAddonRef.current;
-    if (!term || !fitAddon) return;
-    term.clear();
-    fitAddon.fit();
-    startTerminalProcess(term);
-    term.focus();
-  };
-
-  return (
-    <section className="bottom-panel" aria-label="Panel Bawah">
-      <div className="bottom-panel-header">
-        <div className="segmented-tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'terminal'}
-            className={`panel-tab ${activeTab === 'terminal' ? 'is-active' : ''}`}
-            onClick={() => onSelectTab('terminal')}
-          >
-            Terminal
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'problems'}
-            className={`panel-tab ${activeTab === 'problems' ? 'is-active' : ''}`}
-            onClick={() => onSelectTab('problems')}
-          >
-            <span>Problems</span>
-            {sortedDiagnostics.length > 0 ? (
-              <span className="panel-tab-count">{sortedDiagnostics.length}</span>
-            ) : null}
-          </button>
-        </div>
-
-        <div className="bottom-panel-actions">
-          {activeTab === 'terminal' ? (
-            <>
-              <span className="statusbar-item">
-                <TerminalIcon size={13} />
-                <span>{terminalSettings.shell}</span>
-              </span>
-
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={handleClearTerminal}
-                aria-label="Bersihkan layar terminal"
-                title="Bersihkan Terminal"
-              >
-                <Eraser size={13} />
-              </button>
-
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={handleRestartTerminal}
-                aria-label="Mulai ulang sesi terminal"
-                title="Mulai Ulang Terminal"
-              >
-                <RotateCcw size={13} />
-              </button>
-            </>
-          ) : null}
-
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onClosePanel}
-            aria-label="Tutup panel bawah"
-            title="Tutup Panel Bawah (Ctrl+J)"
-          >
-            <X size={14} />
-          </button>
-        </div>
-      </div>
-
-      <div className="bottom-panel-body">
-        <div
-          ref={terminalContainerRef}
-          className={`xterm-host ${activeTab !== 'terminal' ? 'is-hidden' : ''}`}
-        />
-
-        {activeTab === 'problems' ? (
-          <div className="problems-list" role="list">
-            {lspMessage ? (
-              <div className="problems-notice">{lspMessage}</div>
-            ) : null}
-
-            {sortedDiagnostics.length === 0 ? (
-              <div className="problems-empty">
-                Tidak ada masalah yang dilaporkan oleh language server.
-              </div>
-            ) : (
-              sortedDiagnostics.map((item, idx) => (
-                <button
-                  key={`${item.filePath}-${item.startLine}-${item.startColumn}-${idx}`}
-                  type="button"
-                  role="listitem"
-                  className="problem-row"
-                  onClick={() =>
-                    onSelectDiagnostic(
-                      item.filePath,
-                      item.startLine,
-                      item.startColumn,
-                    )
-                  }
-                >
-                  <span className={`problem-severity is-${item.severity}`}>
-                    {item.severity === 'error' ? (
-                      <AlertCircle size={14} />
-                    ) : item.severity === 'warning' ? (
-                      <AlertTriangle size={14} />
-                    ) : (
-                      <Info size={14} />
-                    )}
-                  </span>
-                  <span className="problem-message">{item.message}</span>
-                  {item.source || item.code ? (
-                    <span className="problem-source">
-                      {[item.source, item.code].filter(Boolean).join(' ')}
-                    </span>
-                  ) : null}
-                  <span className="problem-location">
-                    {item.filePath}:{item.startLine}:{item.startColumn}
-                  </span>
-                </button>
-              ))
-            )}
-          </div>
-        ) : null}
-      </div>
-    </section>
-  );
+export function BottomPanel({ themePreference, terminalSettings, activeTab, diagnostics, lspMessage, commandRequest, onSelectTab, onSelectDiagnostic, onClosePanel }: BottomPanelProps) {
+  const makeId = () => `terminal-${crypto.randomUUID()}`;
+  const [sessions, setSessions] = useState<string[]>(() => { const id = makeId(); return [id]; });
+  const [activeId, setActiveId] = useState<string>(() => '');
+  const [split, setSplit] = useState(false);
+  const [secondId, setSecondId] = useState<string | null>(null);
+  useEffect(() => { if (!activeId && sessions[0]) setActiveId(sessions[0]); }, [activeId, sessions]);
+  const sortedDiagnostics = useMemo(() => [...diagnostics].sort((a, b) => severityOrder(a.severity) - severityOrder(b.severity) || a.filePath.localeCompare(b.filePath) || a.startLine - b.startLine), [diagnostics]);
+  const addSession = () => { const id = makeId(); setSessions((items) => [...items, id]); setActiveId(id); };
+  const closeSession = (id: string) => { void killPty(id); setSessions((items) => { const next = items.filter((item) => item !== id); if (!next.length) { const replacement = makeId(); setActiveId(replacement); return [replacement]; } if (activeId === id) setActiveId(next[0]); return next; }); if (secondId === id) setSecondId(null); };
+  const toggleSplit = () => { if (split) { setSplit(false); setSecondId(null); } else { const other = sessions.find((id) => id !== activeId); setSecondId(other ?? null); setSplit(true); } };
+  const primaryId = activeId;
+  const secondaryId = split ? (secondId && sessions.includes(secondId) && secondId !== primaryId ? secondId : sessions.find((id) => id !== primaryId) ?? null) : null;
+  useEffect(() => { if (split && secondaryId) setSecondId(secondaryId); }, [split, secondaryId]);
+  const pane = (id: string | null, className: string) => id ? <div className={className} key={id}><TerminalSessionView id={id} active={activeTab === 'terminal' && activeId === id} settings={terminalSettings} theme={themePreference} commandRequest={commandRequest} /></div> : <div className={className}><span>Pilih sesi terminal untuk pane ini.</span>{sessions.filter((id) => id !== primaryId).map((id) => <button type="button" key={id} onClick={() => setSecondId(id)}>{id}</button>)}</div>;
+  return <section className="bottom-panel" aria-label="Panel Bawah"><div className="bottom-panel-header"><div className="segmented-tabs" role="tablist"><button type="button" role="tab" aria-selected={activeTab === 'terminal'} className={`panel-tab ${activeTab === 'terminal' ? 'is-active' : ''}`} onClick={() => onSelectTab('terminal')}>Terminal</button><button type="button" role="tab" aria-selected={activeTab === 'problems'} className={`panel-tab ${activeTab === 'problems' ? 'is-active' : ''}`} onClick={() => onSelectTab('problems')}>Problems{sortedDiagnostics.length ? <span className="panel-tab-count">{sortedDiagnostics.length}</span> : null}</button></div><div className="bottom-panel-actions">{activeTab === 'terminal' ? <><span className="statusbar-item"><TerminalIcon size={13}/><span>{terminalSettings.shell}</span></span><button type="button" className="icon-btn" aria-label="Tambah sesi terminal" onClick={addSession}>+</button><button type="button" className="icon-btn" aria-label={split ? 'Tutup split terminal' : 'Split terminal'} onClick={toggleSplit}>▥</button></> : null}<button type="button" className="icon-btn" onClick={onClosePanel} aria-label="Tutup panel bawah"><X size={14}/></button></div></div><div className="terminal-session-tabs" role="tablist" aria-label="Sesi terminal">{sessions.map((id) => <div className={`terminal-session-tab${id === activeId ? ' is-active' : ''}`} key={id}><button type="button" role="tab" aria-selected={id === activeId} onClick={() => setActiveId(id)}>{id.slice(-6)}</button><button type="button" aria-label={`Tutup sesi ${id}`} onClick={() => closeSession(id)}>×</button></div>)}</div><div className={`bottom-panel-body${split && activeTab === 'terminal' ? ' terminal-split' : ''}`}>{activeTab === 'terminal' ? <>{pane(primaryId, 'terminal-pane')}{split ? pane(secondaryId, 'terminal-pane') : null}</> : <div className="problems-list" role="list">{lspMessage ? <div className="problems-notice">{lspMessage}</div> : null}{sortedDiagnostics.length === 0 ? <div className="problems-empty">Tidak ada masalah yang dilaporkan oleh language server.</div> : sortedDiagnostics.map((item, index) => <button key={`${item.filePath}-${item.startLine}-${index}`} type="button" role="listitem" className="problem-row" onClick={() => onSelectDiagnostic(item.filePath, item.startLine, item.startColumn)}><span className={`problem-severity is-${item.severity}`}>{item.severity === 'error' ? <AlertCircle size={14}/> : item.severity === 'warning' ? <AlertTriangle size={14}/> : <Info size={14}/>}</span><span className="problem-message">{item.message}</span><span className="problem-location">{item.filePath}:{item.startLine}:{item.startColumn}</span></button>)}</div>}</div></section>;
 }

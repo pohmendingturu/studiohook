@@ -35,6 +35,106 @@ pub struct GitStatusSummary {
     pub truncated: bool,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchInfo {
+    pub name: String,
+    pub is_current: bool,
+}
+
+fn validate_branch_name(root: &Path, name: &str) -> Result<(), CommandError> {
+    if !branch_name_shape_is_valid(name) {
+        return Err(CommandError::new(
+            "GIT_INVALID_BRANCH",
+            "Nama branch tidak valid.",
+        ));
+    }
+    let output = run_git(root, &["check-ref-format", "--branch", name])?;
+    if !output.success {
+        return Err(CommandError::new(
+            "GIT_INVALID_BRANCH",
+            "Nama branch tidak valid.",
+        ));
+    }
+    Ok(())
+}
+
+fn branch_name_shape_is_valid(name: &str) -> bool {
+    !name.trim().is_empty()
+        && !name.starts_with('-')
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+#[tauri::command]
+pub async fn git_list_branches(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<GitBranchInfo>, CommandError> {
+    let root = get_locked_workspace_root(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let output = run_git(
+            &root,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        )?;
+        if !output.success {
+            return Err(CommandError::new(
+                "GIT_ERROR",
+                "Gagal membaca daftar branch.",
+            ));
+        }
+        let current = run_git(&root, &["branch", "--show-current"])?;
+        let current = String::from_utf8_lossy(&current.stdout).trim().to_string();
+        let branches = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|s| !s.is_empty())
+            .map(|name| GitBranchInfo {
+                name: name.to_string(),
+                is_current: name == current,
+            })
+            .collect();
+        Ok(branches)
+    })
+    .await
+    .map_err(|_| CommandError::new("IO_ERROR", "Gagal membaca daftar branch."))?
+}
+
+#[tauri::command]
+pub async fn git_create_branch(
+    state: tauri::State<'_, AppState>,
+    name: String,
+) -> Result<(), CommandError> {
+    let root = get_locked_workspace_root(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        validate_branch_name(&root, &name)?;
+        let out = run_git(&root, &["branch", "--", &name])?;
+        if out.success {
+            Ok(())
+        } else {
+            Err(CommandError::new(
+                "GIT_BRANCH_CREATE_ERROR",
+                "Gagal membuat branch. Periksa apakah nama sudah digunakan.",
+            ))
+        }
+    })
+    .await
+    .map_err(|_| CommandError::new("IO_ERROR", "Gagal membuat branch."))?
+}
+
+#[tauri::command]
+pub async fn git_checkout_branch(
+    state: tauri::State<'_, AppState>,
+    name: String,
+) -> Result<(), CommandError> {
+    let root = get_locked_workspace_root(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        validate_branch_name(&root, &name)?;
+        let status = run_git(&root, &["status", "--porcelain=v1", "--untracked-files=all"])?;
+        if !status.success { return Err(CommandError::new("GIT_ERROR", "Gagal memeriksa perubahan lokal.")); }
+        if !status.stdout.is_empty() { return Err(CommandError::new("GIT_LOCAL_CHANGES", "Checkout diblokir oleh perubahan lokal. Commit atau stash perubahan terlebih dahulu.")); }
+        let out = run_git(&root, &["switch", "--quiet", &name])?;
+        if out.success { Ok(()) } else { Err(CommandError::new("GIT_CHECKOUT_ERROR", "Checkout branch gagal.")) }
+    }).await.map_err(|_| CommandError::new("IO_ERROR", "Gagal berpindah branch."))?
+}
+
 struct GitOutput {
     success: bool,
     stdout: Vec<u8>,
@@ -660,7 +760,16 @@ pub async fn git_discard_file(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_branch_header, parse_status_z};
+    use super::{branch_name_shape_is_valid, parse_branch_header, parse_status_z};
+
+    #[test]
+    fn validates_branch_name_shape() {
+        assert!(branch_name_shape_is_valid("feature/git-panel"));
+        assert!(!branch_name_shape_is_valid(""));
+        assert!(!branch_name_shape_is_valid("-option"));
+        assert!(!branch_name_shape_is_valid("feature branch"));
+        assert!(!branch_name_shape_is_valid("feature\nbranch"));
+    }
 
     #[test]
     fn parses_branch_headers() {

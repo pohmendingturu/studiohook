@@ -254,6 +254,9 @@ export function App() {
   const [fileTree, setFileTree] = useState<FileNode[]>([]);
   const [openTabs, setOpenTabs] = useState<OpenDocumentTab[]>([]);
   const [activeTabPath, setActiveTabPath] = useState<string | null>(null);
+  const [splitOrientation, setSplitOrientation] = useState<'horizontal' | 'vertical' | null>(null);
+  const [activePaneId, setActivePaneId] = useState<'primary' | 'secondary'>('primary');
+  const [secondaryTabPath, setSecondaryTabPath] = useState<string | null>(null);
   const [conflictsByPath, setConflictsByPath] = useState<
     Record<string, EditorFileConflict>
   >({});
@@ -3057,6 +3060,12 @@ export function App() {
 
         <div className="center-stack">
           <EditorArea
+            splitOrientation={splitOrientation}
+            activePaneId={activePaneId}
+            secondaryTabPath={secondaryTabPath}
+            onSetSplitOrientation={setSplitOrientation}
+            onSetActivePaneId={setActivePaneId}
+            onSetSecondaryTabPath={setSecondaryTabPath}
             workspacePath={workspace ? workspace.path : null}
             tabs={openTabs}
             activeTabPath={activeTabPath}

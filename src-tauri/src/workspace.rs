@@ -1,5 +1,5 @@
 use crate::lsp::LspManager;
-use crate::pty::PtySession;
+use crate::pty::PtyRegistry;
 use crate::recent_projects;
 use crate::settings::SettingsStore;
 use crate::tree_sitter_outline::TreeSitterManager;
@@ -96,7 +96,7 @@ pub struct AppState {
     pub settings: SettingsStore,
     pub workspace_root: Mutex<Option<PathBuf>>,
     pub watcher: Mutex<Option<WorkspaceWatcher>>,
-    pub pty: Mutex<Option<PtySession>>,
+    pub pty: Mutex<PtyRegistry>,
     pub tree_sitter: Mutex<TreeSitterManager>,
     pub lsp: Mutex<LspManager>,
 }

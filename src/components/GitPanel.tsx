@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   FileCode,
@@ -12,13 +12,17 @@ import {
 } from 'lucide-react';
 import {
   gitCommit,
+  gitCheckoutBranch,
+  gitCreateBranch,
   gitDiscardFile,
   GitFileChange,
   gitGetDiff,
   gitInitRepo,
+  gitListBranches,
   gitStageAll,
   gitStageFile,
   GitStatusSummary,
+  GitBranchInfo,
   gitUnstageAll,
   gitUnstageFile,
   WorkspaceRoot,
@@ -92,6 +96,26 @@ export function GitPanel({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [pendingDiscard, setPendingDiscard] = useState<GitFileChange | null>(null);
   const [activeDiff, setActiveDiff] = useState<ActiveDiffState | null>(null);
+  const [branches, setBranches] = useState<GitBranchInfo[]>([]);
+  const [branchName, setBranchName] = useState('');
+  const [branchMenuOpen, setBranchMenuOpen] = useState(false);
+  const branchMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const refreshBranches = async () => setBranches(await gitListBranches());
+  useEffect(() => { void refreshBranches().catch((err: unknown) => setFeedback(extractErrorMessage(err, 'Gagal memuat branch.'))); }, [workspace?.path]);
+  useEffect(() => {
+    if (!branchMenuOpen) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setBranchMenuOpen(false); };
+    const onOutside = (event: MouseEvent) => { if (!branchMenuRef.current?.contains(event.target as Node)) setBranchMenuOpen(false); };
+    document.addEventListener('keydown', onKey); document.addEventListener('mousedown', onOutside);
+    return () => { document.removeEventListener('keydown', onKey); document.removeEventListener('mousedown', onOutside); };
+  }, [branchMenuOpen]);
+  const runBranchAction = async (action: () => Promise<void>, message: string) => {
+    setIsBusy(true); setFeedback(null);
+    try { await action(); await Promise.all([onRefreshStatus(), refreshBranches()]); setFeedback(message); }
+    catch (err) { setFeedback(extractErrorMessage(err, 'Operasi branch gagal. Commit atau stash perubahan lokal jika checkout terhalang.')); }
+    finally { setIsBusy(false); }
+  };
 
   useEffect(() => {
     setActiveDiff(null);
@@ -307,11 +331,18 @@ export function GitPanel({
         </div>
       ) : (
         <>
-          <div className="git-branch-bar">
-            <span className="git-branch-label">
+          <div className="git-branch-bar" ref={branchMenuRef}>
+            <button type="button" className="git-branch-label git-branch-trigger" aria-label="Pilih branch Git" aria-expanded={branchMenuOpen} onClick={() => setBranchMenuOpen((open) => !open)}>
               <GitBranch size={14} />
               <span>{status ? status.branch : 'Memuat...'}</span>
-            </span>
+            </button>
+            {branchMenuOpen ? <div className="git-branch-menu" role="group" aria-label="Branch Git">
+              {branches.map((branch) => <button type="button" key={branch.name} disabled={busy || branch.isCurrent} onClick={() => { setBranchMenuOpen(false); void runBranchAction(() => gitCheckoutBranch(branch.name), `Berpindah ke ${branch.name}.`); }}>{branch.isCurrent ? '✓ ' : ''}{branch.name}</button>)}
+              <form className="git-branch-create" onSubmit={(event) => { event.preventDefault(); const name = branchName.trim(); if (!name) return; void runBranchAction(async () => { await gitCreateBranch(name); await gitCheckoutBranch(name); setBranchName(''); setBranchMenuOpen(false); }, `Branch ${name} dibuat dan dipilih.`); }}>
+                <input value={branchName} onChange={(event) => setBranchName(event.target.value)} aria-label="Nama branch baru" placeholder="Nama branch baru" />
+                <button type="submit" disabled={busy || !branchName.trim()} aria-label="Buat dan pindah ke branch">Buat</button>
+              </form>
+            </div> : null}
           </div>
 
           <div className="git-commit-box">

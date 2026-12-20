@@ -46,7 +46,7 @@ import {
 } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
 import { basicSetup } from 'codemirror';
-import { Braces, ChevronRight, FolderOpen, Save, X } from 'lucide-react';
+import { Braces, ChevronRight, Columns2, FolderOpen, Save, X } from 'lucide-react';
 import {
   AppSettings,
   DocumentSymbolNode,
@@ -95,6 +95,12 @@ export interface EditorActionRequest {
 }
 
 interface EditorAreaProps {
+  splitOrientation: 'horizontal' | 'vertical' | null;
+  activePaneId: 'primary' | 'secondary';
+  secondaryTabPath: string | null;
+  onSetSplitOrientation: (value: 'horizontal' | 'vertical' | null) => void;
+  onSetActivePaneId: (value: 'primary' | 'secondary') => void;
+  onSetSecondaryTabPath: (value: string | null) => void;
   workspacePath: string | null;
   tabs: OpenDocumentTab[];
   activeTabPath: string | null;
@@ -610,7 +616,7 @@ function mapLspDiagnosticsToCodeMirror(
   return result;
 }
 
-export function EditorArea({
+function EditorPane({
   workspacePath,
   tabs,
   activeTabPath,
@@ -2041,4 +2047,43 @@ export function EditorArea({
       ) : null}
     </main>
   );
+}
+
+export function EditorArea(props: EditorAreaProps) {
+  const [splitMenuOpen, setSplitMenuOpen] = useState(false);
+  const splitMenuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!splitMenuOpen) return;
+    const outside = (event: MouseEvent) => { if (!splitMenuRef.current?.contains(event.target as Node)) setSplitMenuOpen(false); };
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') setSplitMenuOpen(false); };
+    document.addEventListener('mousedown', outside);
+    document.addEventListener('keydown', escape);
+    return () => { document.removeEventListener('mousedown', outside); document.removeEventListener('keydown', escape); };
+  }, [splitMenuOpen]);
+  const openSplit = (orientation: 'horizontal' | 'vertical') => {
+    props.onSetSplitOrientation(orientation);
+    const other = props.tabs.find((tab) => tab.path !== props.activeTabPath);
+    props.onSetSecondaryTabPath(other?.path ?? null);
+  };
+  const pane = (id: 'primary' | 'secondary', path: string | null) => (
+    <div className={`split-pane${props.activePaneId === id ? ' is-focused' : ''}`} onFocusCapture={() => props.onSetActivePaneId(id)} onMouseDown={() => props.onSetActivePaneId(id)}>
+      <EditorPane {...props} activeTabPath={path} sessionRestore={id === 'primary' ? props.sessionRestore : null} onSelectTab={(next) => {
+        if (id === 'secondary' && next === props.activeTabPath) return;
+        if (id === 'primary' && next === props.secondaryTabPath) props.onSetSecondaryTabPath(null);
+        if (id === 'primary') props.onSelectTab(next); else props.onSetSecondaryTabPath(next);
+      }} />
+    </div>
+  );
+  return <main className={`editor-area${props.splitOrientation ? ` is-split split-${props.splitOrientation}` : ''}`}>
+    <div className="split-toolbar" ref={splitMenuRef}>
+      <button type="button" className="split-menu-trigger" aria-label="Pengaturan Split Editor" aria-haspopup="menu" aria-expanded={splitMenuOpen} onClick={() => setSplitMenuOpen((open) => !open)}><Columns2 size={15} /></button>
+      {splitMenuOpen ? <div className="split-menu" role="menu">
+        <button type="button" role="menuitem" onClick={() => { openSplit('horizontal'); setSplitMenuOpen(false); }}>Split Kiri/Kanan</button>
+        <button type="button" role="menuitem" onClick={() => { openSplit('vertical'); setSplitMenuOpen(false); }}>Split Atas/Bawah</button>
+        {props.splitOrientation ? <button type="button" role="menuitem" onClick={() => { props.onSetSplitOrientation(null); props.onSetSecondaryTabPath(null); props.onSetActivePaneId('primary'); setSplitMenuOpen(false); }}>Tutup Split</button> : null}
+      </div> : null}
+    </div>
+    {pane('primary', props.activeTabPath)}
+    {props.splitOrientation ? (props.secondaryTabPath ? pane('secondary', props.secondaryTabPath) : <div className="split-pane split-empty" onFocusCapture={() => props.onSetActivePaneId('secondary')}><span>Pilih tab untuk membuka di pane ini.</span>{props.tabs.filter((tab) => tab.path !== props.activeTabPath).map((tab) => <button type="button" key={tab.path} onClick={() => props.onSetSecondaryTabPath(tab.path)}>{tab.name}</button>)}</div>) : null}
+  </main>;
 }
