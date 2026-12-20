@@ -1,1 +1,0 @@
-{"default":{"identifier":"default","description":"Minimum permissions for StudioHook main window, custom title bar, and folder picker","local":true,"windows":["main"],"permissions":["core:default","core:window:allow-start-dragging","core:window:allow-minimize","core:window:allow-toggle-maximize","core:window:allow-is-maximized","core:window:allow-close","dialog:allow-open"]}}
