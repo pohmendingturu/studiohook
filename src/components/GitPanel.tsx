@@ -12,6 +12,11 @@ import {
 } from 'lucide-react';
 import {
   gitCommit,
+  gitFetch,
+  gitPull,
+  gitPush,
+  gitGetHistory,
+  GitCommitInfo,
   gitCheckoutBranch,
   gitCreateBranch,
   gitDiscardFile,
@@ -99,10 +104,21 @@ export function GitPanel({
   const [branches, setBranches] = useState<GitBranchInfo[]>([]);
   const [branchName, setBranchName] = useState('');
   const [branchMenuOpen, setBranchMenuOpen] = useState(false);
+  const [history, setHistory] = useState<GitCommitInfo[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [remoteBusy, setRemoteBusy] = useState(false);
   const branchMenuRef = useRef<HTMLDivElement | null>(null);
 
   const refreshBranches = async () => setBranches(await gitListBranches());
+  const refreshHistory = async () => setHistory(await gitGetHistory());
   useEffect(() => { void refreshBranches().catch((err: unknown) => setFeedback(extractErrorMessage(err, 'Gagal memuat branch.'))); }, [workspace?.path]);
+  useEffect(() => { void refreshHistory().catch(() => setHistory([])); }, [workspace?.path]);
+  const runRemote = async (action: () => Promise<void>, label: string) => {
+    setRemoteBusy(true); setFeedback(null);
+    try { await action(); await Promise.all([onRefreshStatus(), refreshBranches(), refreshHistory()]); setFeedback(`${label} selesai.`); }
+    catch (err) { setFeedback(extractErrorMessage(err, `${label} gagal. Periksa remote, autentikasi, upstream, atau perubahan lokal.`)); }
+    finally { setRemoteBusy(false); }
+  };
   useEffect(() => {
     if (!branchMenuOpen) return;
     const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setBranchMenuOpen(false); };
@@ -336,6 +352,11 @@ export function GitPanel({
               <GitBranch size={14} />
               <span>{status ? status.branch : 'Memuat...'}</span>
             </button>
+            <div className="git-remote-actions" aria-label="Operasi remote Git">
+              <button type="button" disabled={busy || remoteBusy} onClick={() => void runRemote(gitFetch, 'Fetch')}>Fetch</button>
+              <button type="button" disabled={busy || remoteBusy} onClick={() => void runRemote(gitPull, 'Pull')}>{remoteBusy ? 'Memproses…' : 'Pull'}</button>
+              <button type="button" disabled={busy || remoteBusy} onClick={() => void runRemote(gitPush, 'Push')}>Push</button>
+            </div>
             {branchMenuOpen ? <div className="git-branch-menu" role="group" aria-label="Branch Git">
               {branches.map((branch) => <button type="button" key={branch.name} disabled={busy || branch.isCurrent} onClick={() => { setBranchMenuOpen(false); void runBranchAction(() => gitCheckoutBranch(branch.name), `Berpindah ke ${branch.name}.`); }}>{branch.isCurrent ? '✓ ' : ''}{branch.name}</button>)}
               <form className="git-branch-create" onSubmit={(event) => { event.preventDefault(); const name = branchName.trim(); if (!name) return; void runBranchAction(async () => { await gitCreateBranch(name); await gitCheckoutBranch(name); setBranchName(''); setBranchMenuOpen(false); }, `Branch ${name} dibuat dan dipilih.`); }}>
@@ -344,6 +365,11 @@ export function GitPanel({
               </form>
             </div> : null}
           </div>
+
+          <section className="git-history">
+            <button type="button" className="git-history-toggle" aria-label="Tampilkan atau sembunyikan riwayat commit" aria-expanded={historyOpen} onClick={() => { setHistoryOpen((open) => !open); if (!history.length) void refreshHistory(); }}>Riwayat commit</button>
+            {historyOpen ? <ol className="git-history-list">{history.map((commit) => <li key={commit.hash}><span className="git-history-hash">{commit.hash}</span><span className="git-history-message" title={commit.message}>{commit.message}</span><span className="git-history-meta">{commit.author} · <time dateTime={commit.date}>{commit.date}</time></span></li>)}</ol> : null}
+          </section>
 
           <div className="git-commit-box">
             <input

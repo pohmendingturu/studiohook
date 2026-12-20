@@ -222,6 +222,7 @@ export interface GitStatusSummary {
 }
 
 export interface GitBranchInfo { name: string; isCurrent: boolean }
+export interface GitCommitInfo { hash: string; message: string; author: string; date: string }
 
 export type WorkspaceFsChange =
   | { kind: 'created'; path: string }
@@ -564,6 +565,14 @@ export async function gitCreateBranch(name: string): Promise<void> {
 export async function gitCheckoutBranch(name: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke<void>('git_checkout_branch', { name });
+}
+
+export async function gitFetch(): Promise<void> { if (isTauriRuntime()) await invoke<void>('git_fetch'); }
+export async function gitPull(): Promise<void> { if (isTauriRuntime()) await invoke<void>('git_pull'); }
+export async function gitPush(): Promise<void> { if (isTauriRuntime()) await invoke<void>('git_push'); }
+export async function gitGetHistory(limit?: number): Promise<GitCommitInfo[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<GitCommitInfo[]>('git_get_history', { limit: limit ?? null });
 }
 
 export async function gitInitRepo(): Promise<void> {

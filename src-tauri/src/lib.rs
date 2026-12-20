@@ -11,8 +11,8 @@ mod workspace;
 
 use git::{
     get_git_status, git_checkout_branch, git_commit, git_create_branch, git_discard_file,
-    git_get_diff, git_init_repo, git_list_branches, git_stage_all, git_stage_file, git_unstage_all,
-    git_unstage_file,
+    git_fetch, git_get_diff, git_get_history, git_init_repo, git_list_branches, git_pull, git_push,
+    git_stage_all, git_stage_file, git_unstage_all, git_unstage_file,
 };
 use lsp::{
     lsp_completion, lsp_definition, lsp_did_change, lsp_did_close, lsp_did_open, lsp_did_save,
@@ -102,6 +102,10 @@ pub fn run() {
             git_list_branches,
             git_create_branch,
             git_checkout_branch,
+            git_fetch,
+            git_pull,
+            git_push,
+            git_get_history,
             git_init_repo,
             git_stage_file,
             git_unstage_file,

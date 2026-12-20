@@ -42,6 +42,165 @@ pub struct GitBranchInfo {
     pub is_current: bool,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitInfo {
+    pub hash: String,
+    pub message: String,
+    pub author: String,
+    pub date: String,
+}
+
+fn clamp_history_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(25).clamp(1, 100)
+}
+
+fn parse_git_history(bytes: &[u8]) -> Vec<GitCommitInfo> {
+    String::from_utf8_lossy(bytes)
+        .split('\u{1e}')
+        .filter_map(|record| {
+            let fields: Vec<_> = record.trim_matches(['\n', '\r']).split('\u{1f}').collect();
+            if fields.len() != 4 || fields[0].is_empty() {
+                return None;
+            }
+            Some(GitCommitInfo {
+                hash: fields[0].to_string(),
+                message: fields[1].to_string(),
+                author: fields[2].to_string(),
+                date: fields[3].to_string(),
+            })
+        })
+        .collect()
+}
+
+fn require_remote(root: &Path) -> Result<(), CommandError> {
+    let out = run_git(root, &["remote"])?;
+    if out.success && !out.stdout.is_empty() {
+        Ok(())
+    } else {
+        Err(CommandError::new(
+            "GIT_REMOTE_MISSING",
+            "Remote Git belum dikonfigurasi.",
+        ))
+    }
+}
+
+fn require_upstream(root: &Path) -> Result<(), CommandError> {
+    let out = run_git(
+        root,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    )?;
+    if out.success {
+        Ok(())
+    } else {
+        Err(CommandError::new(
+            "GIT_UPSTREAM_MISSING",
+            "Upstream branch belum disetel.",
+        ))
+    }
+}
+
+fn remote_error() -> CommandError {
+    CommandError::new(
+        "GIT_REMOTE_ERROR",
+        "Operasi remote gagal. Periksa koneksi, autentikasi, remote, atau konflik branch.",
+    )
+}
+
+#[tauri::command]
+pub async fn git_fetch(state: tauri::State<'_, AppState>) -> Result<(), CommandError> {
+    let root = get_locked_workspace_root(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        require_remote(&root)?;
+        let out = run_git(&root, &["fetch", "--all", "--prune"])?;
+        if out.success {
+            Ok(())
+        } else {
+            Err(remote_error())
+        }
+    })
+    .await
+    .map_err(|_| CommandError::new("IO_ERROR", "Gagal menjalankan fetch."))?
+}
+
+#[tauri::command]
+pub async fn git_pull(state: tauri::State<'_, AppState>) -> Result<(), CommandError> {
+    let root = get_locked_workspace_root(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        require_remote(&root)?;
+        require_upstream(&root)?;
+        let status = run_git(
+            &root,
+            &["status", "--porcelain=v1", "--untracked-files=all"],
+        )?;
+        if !status.success {
+            return Err(remote_error());
+        }
+        if !status.stdout.is_empty() {
+            return Err(CommandError::new(
+                "GIT_LOCAL_CHANGES",
+                "Pull diblokir oleh perubahan lokal. Commit atau stash terlebih dahulu.",
+            ));
+        }
+        let out = run_git(&root, &["pull", "--ff-only"])?;
+        if out.success {
+            Ok(())
+        } else {
+            Err(remote_error())
+        }
+    })
+    .await
+    .map_err(|_| CommandError::new("IO_ERROR", "Gagal menjalankan pull."))?
+}
+
+#[tauri::command]
+pub async fn git_push(state: tauri::State<'_, AppState>) -> Result<(), CommandError> {
+    let root = get_locked_workspace_root(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        require_remote(&root)?;
+        require_upstream(&root)?;
+        let out = run_git(&root, &["push"])?;
+        if out.success {
+            Ok(())
+        } else {
+            Err(remote_error())
+        }
+    })
+    .await
+    .map_err(|_| CommandError::new("IO_ERROR", "Gagal menjalankan push."))?
+}
+
+#[tauri::command]
+pub async fn git_get_history(
+    state: tauri::State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<GitCommitInfo>, CommandError> {
+    let root = get_locked_workspace_root(&state)?;
+    let limit = clamp_history_limit(limit);
+    tauri::async_runtime::spawn_blocking(move || {
+        let count = limit.to_string();
+        let out = run_git(
+            &root,
+            &["log", "-n", &count, "--format=%h%x1f%s%x1f%an%x1f%cI%x1e"],
+        )?;
+        if out.success {
+            Ok(parse_git_history(&out.stdout))
+        } else {
+            Err(CommandError::new(
+                "GIT_HISTORY_ERROR",
+                "Gagal membaca riwayat commit.",
+            ))
+        }
+    })
+    .await
+    .map_err(|_| CommandError::new("IO_ERROR", "Gagal membaca riwayat commit."))?
+}
+
 fn validate_branch_name(root: &Path, name: &str) -> Result<(), CommandError> {
     if !branch_name_shape_is_valid(name) {
         return Err(CommandError::new(
@@ -760,7 +919,27 @@ pub async fn git_discard_file(
 
 #[cfg(test)]
 mod tests {
-    use super::{branch_name_shape_is_valid, parse_branch_header, parse_status_z};
+    use super::{
+        branch_name_shape_is_valid, clamp_history_limit, parse_branch_header, parse_git_history,
+        parse_status_z,
+    };
+
+    #[test]
+    fn clamps_history_limit_to_safe_range() {
+        assert_eq!(clamp_history_limit(None), 25);
+        assert_eq!(clamp_history_limit(Some(0)), 1);
+        assert_eq!(clamp_history_limit(Some(20)), 20);
+        assert_eq!(clamp_history_limit(Some(500)), 100);
+    }
+
+    #[test]
+    fn parses_git_log_records() {
+        let raw = b"abc123\x1fA commit message\x1fAda\x1f2025-02-03T10:00:00+00:00\x1e";
+        let commits = parse_git_history(raw);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].hash, "abc123");
+        assert_eq!(commits[0].author, "Ada");
+    }
 
     #[test]
     fn validates_branch_name_shape() {
