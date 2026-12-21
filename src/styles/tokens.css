@@ -1621,6 +1621,7 @@ textarea:focus-visible {
   border-right: 1px solid var(--border-color);
   color: var(--gb-fg-muted);
   background-color: var(--surface-sidebar);
+  font-size: 13px;
   transition: background-color 110ms ease-out, color 110ms ease-out;
 }
 
@@ -1642,6 +1643,30 @@ textarea:focus-visible {
   background-color: var(--rh-orange);
 }
 
+.tab-pin-btn {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  color: var(--gb-fg-muted);
+}
+
+.tab-pin-btn:hover,
+.tab-pin-btn:focus-visible,
+.tab-pin-btn.is-pinned {
+  color: var(--rh-orange);
+  background-color: var(--surface-hover);
+}
+
+.tab-pin-btn:focus-visible,
+.tab-close-btn:focus-visible {
+  outline: 2px solid var(--rh-orange);
+  outline-offset: 1px;
+}
+
 .tab-close-btn {
   width: 18px;
   height: 18px;
@@ -1655,6 +1680,14 @@ textarea:focus-visible {
 .tab-close-btn:hover {
   background-color: var(--surface-hover);
   color: var(--gb-fg-bright);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .editor-tab,
+  .tab-pin-btn,
+  .tab-close-btn {
+    transition: none;
+  }
 }
 
 .editor-breadcrumb {

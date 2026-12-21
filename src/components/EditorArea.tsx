@@ -48,7 +48,7 @@ import {
 import { tags } from '@lezer/highlight';
 import { basicSetup } from 'codemirror';
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, openSearchPanel, replaceAll, replaceNext, searchKeymap } from '@codemirror/search';
-import { Braces, ChevronRight, Columns2, FolderOpen, Save, X } from 'lucide-react';
+import { Braces, ChevronRight, Columns2, FolderOpen, Pin, Save, X } from 'lucide-react';
 import {
   AppSettings,
   DocumentSymbolNode,
@@ -107,6 +107,7 @@ interface EditorAreaProps {
   onSetSecondaryTabPath: (value: string | null) => void;
   workspacePath: string | null;
   tabs: OpenDocumentTab[];
+  pinnedTabPaths: ReadonlySet<string>;
   activeTabPath: string | null;
   themePreference: ThemePreference;
   editorSettings: AppSettings['editor'];
@@ -140,6 +141,7 @@ interface EditorAreaProps {
   onDismissEditorNotice: (id: number) => void;
   onSelectTab: (path: string) => void;
   onCloseTab: (path: string) => void;
+  onTogglePinTab: (path: string) => void;
   onCloseOtherTabs: (keepPath: string) => void;
   onCloseAllTabs: () => void;
   onDirtyChange: (path: string, isDirty: boolean) => void;
@@ -633,6 +635,7 @@ function mapLspDiagnosticsToCodeMirror(
 function EditorPane({
   workspacePath,
   tabs,
+  pinnedTabPaths,
   activeTabPath,
   themePreference,
   editorSettings,
@@ -650,6 +653,7 @@ function EditorPane({
   onDismissEditorNotice,
   onSelectTab,
   onCloseTab,
+  onTogglePinTab,
   onCloseOtherTabs,
   onCloseAllTabs,
   onDirtyChange,
@@ -1714,21 +1718,36 @@ function EditorPane({
               >
                 <GruvboxFileIcon fileName={tab.name} size={14} />
                 <span>{tab.name}</span>
+                <button
+                  type="button"
+                  className={`tab-pin-btn${pinnedTabPaths.has(tab.path) ? ' is-pinned' : ''}`}
+                  aria-label={`${pinnedTabPaths.has(tab.path) ? 'Lepas pin' : 'Pin'} tab ${tab.name}`}
+                  aria-pressed={pinnedTabPaths.has(tab.path)}
+                  title={pinnedTabPaths.has(tab.path) ? 'Lepas pin tab' : 'Pin tab di sisi kiri'}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onTogglePinTab(tab.path);
+                  }}
+                >
+                  <Pin size={12} aria-hidden="true" />
+                </button>
                 {tab.isDirty ? (
                   <span className="tab-dirty-dot" title="Perubahan belum disimpan" />
                 ) : null}
-                <button
-                  type="button"
-                  className="tab-close-btn"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onCloseTab(tab.path);
-                  }}
-                  aria-label={`Tutup ${tab.name}`}
-                  title="Tutup Tab (Ctrl+W)"
-                >
-                  <X size={13} />
-                </button>
+                {!pinnedTabPaths.has(tab.path) ? (
+                  <button
+                    type="button"
+                    className="tab-close-btn"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onCloseTab(tab.path);
+                    }}
+                    aria-label={`Tutup ${tab.name}`}
+                    title="Tutup Tab (Ctrl+W)"
+                  >
+                    <X size={13} />
+                  </button>
+                ) : null}
               </div>
             );
           })}
@@ -2051,6 +2070,20 @@ function EditorPane({
                 onClick={() => {
                   const target = contextMenu.tabPath;
                   setContextMenu(null);
+                  onTogglePinTab(target);
+                }}
+              >
+                <span>{pinnedTabPaths.has(contextMenu.tabPath) ? 'Unpin Tab' : 'Pin Tab'}</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                disabled={pinnedTabPaths.has(contextMenu.tabPath)}
+                onClick={() => {
+                  const target = contextMenu.tabPath;
+                  setContextMenu(null);
                   onCloseTab(target);
                 }}
               >
@@ -2137,9 +2170,18 @@ export function EditorArea(props: EditorAreaProps) {
     const other = props.tabs.find((tab) => tab.path !== props.activeTabPath);
     props.onSetSecondaryTabPath(other?.path ?? null);
   };
+  const orderedTabs = useMemo(
+    () =>
+      [...props.tabs].sort(
+        (left, right) =>
+          Number(props.pinnedTabPaths.has(right.path)) -
+          Number(props.pinnedTabPaths.has(left.path)),
+      ),
+    [props.pinnedTabPaths, props.tabs],
+  );
   const pane = (id: 'primary' | 'secondary', path: string | null) => (
     <div className={`split-pane${props.activePaneId === id ? ' is-focused' : ''}`} onFocusCapture={() => props.onSetActivePaneId(id)} onMouseDown={() => props.onSetActivePaneId(id)}>
-      <EditorPane {...props} activeTabPath={path} sessionRestore={id === 'primary' ? props.sessionRestore : null} onSelectTab={(next) => {
+      <EditorPane {...props} tabs={orderedTabs} activeTabPath={path} sessionRestore={id === 'primary' ? props.sessionRestore : null} onSelectTab={(next) => {
         if (id === 'secondary' && next === props.activeTabPath) return;
         if (id === 'primary' && next === props.secondaryTabPath) props.onSetSecondaryTabPath(null);
         if (id === 'primary') props.onSelectTab(next); else props.onSetSecondaryTabPath(next);
@@ -2157,7 +2199,7 @@ export function EditorArea(props: EditorAreaProps) {
       </div> : null}
     </div>
     {pane('primary', props.activeTabPath)}
-    {props.splitOrientation ? (props.secondaryTabPath ? pane('secondary', props.secondaryTabPath) : <div className="split-pane split-empty" onFocusCapture={() => props.onSetActivePaneId('secondary')}><span>Pilih tab untuk membuka di pane ini.</span>{props.tabs.filter((tab) => tab.path !== props.activeTabPath).map((tab) => <button type="button" key={tab.path} onClick={() => props.onSetSecondaryTabPath(tab.path)}>{tab.name}</button>)}</div>) : null}
+    {props.splitOrientation ? (props.secondaryTabPath ? pane('secondary', props.secondaryTabPath) : <div className="split-pane split-empty" onFocusCapture={() => props.onSetActivePaneId('secondary')}><span>Pilih tab untuk membuka di pane ini.</span>{orderedTabs.filter((tab) => tab.path !== props.activeTabPath).map((tab) => <button type="button" key={tab.path} onClick={() => props.onSetSecondaryTabPath(tab.path)}>{tab.name}</button>)}</div>) : null}
   </main>
   {props.externalDiff ? (
     <ExternalDiffModal

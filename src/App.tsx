@@ -264,6 +264,7 @@ export function App() {
   const [workspace, setWorkspace] = useState<WorkspaceRoot | null>(null);
   const [fileTree, setFileTree] = useState<FileNode[]>([]);
   const [openTabs, setOpenTabs] = useState<OpenDocumentTab[]>([]);
+  const [pinnedTabPaths, setPinnedTabPaths] = useState<Set<string>>(() => new Set());
   const [activeTabPath, setActiveTabPath] = useState<string | null>(null);
   const [splitOrientation, setSplitOrientation] = useState<'horizontal' | 'vertical' | null>(null);
   const [activePaneId, setActivePaneId] = useState<'primary' | 'secondary'>('primary');
@@ -333,6 +334,7 @@ export function App() {
   const flushSessionRef = useRef<() => Promise<void>>(async () => {});
   const isClosingRef = useRef(false);
   const openTabsRef = useRef(openTabs);
+  const pinnedTabPathsRef = useRef(pinnedTabPaths);
   const activeTabPathRef = useRef(activeTabPath);
   const conflictsRef = useRef(new Map<string, EditorFileConflict>());
   const autoSavePausedRef = useRef(new Set<string>());
@@ -359,6 +361,7 @@ export function App() {
   const manualWorkspaceOpenRequestedRef = useRef(false);
 
   openTabsRef.current = openTabs;
+  pinnedTabPathsRef.current = pinnedTabPaths;
   activeTabPathRef.current = activeTabPath;
   workspacePathRef.current = workspace?.path ?? null;
 
@@ -886,6 +889,8 @@ export function App() {
 
     setWorkspace(selected);
     setOpenTabs([]);
+    pinnedTabPathsRef.current = new Set();
+    setPinnedTabPaths(new Set());
     setActiveTabPath(null);
     setConflictsByPath({});
     setSymbolsByPath({});
@@ -1315,6 +1320,22 @@ export function App() {
       const affectedTabs = tabsBeforeRename.filter(
         (tab) => tab.path === oldPath || tab.path.startsWith(`${oldPath}/`),
       );
+      const nextPinnedPaths = new Set(pinnedTabPathsRef.current);
+      let pinnedPathsChanged = false;
+      for (const tab of affectedTabs) {
+        if (!nextPinnedPaths.has(tab.path)) continue;
+        nextPinnedPaths.delete(tab.path);
+        pinnedPathsChanged = true;
+        nextPinnedPaths.add(
+          tab.path === oldPath
+            ? normalizedNewPath
+            : `${normalizedNewPath}${tab.path.slice(oldPath.length)}`,
+        );
+      }
+      if (pinnedPathsChanged) {
+        pinnedTabPathsRef.current = nextPinnedPaths;
+        setPinnedTabPaths(nextPinnedPaths);
+      }
       const latestByPath = new Map(
         affectedTabs.map((tab) => [
           tab.path,
@@ -1594,9 +1615,14 @@ export function App() {
 
   const handleCloseTab = useCallback(
     (path: string) => {
+      if (pinnedTabPathsRef.current.has(path)) return;
       teardownDocumentIntelligence(path);
       setOpenTabs((prev) => {
         const next = prev.filter((tab) => tab.path !== path);
+        if (secondaryTabPath === path) {
+          setSecondaryTabPath(null);
+          setActivePaneId('primary');
+        }
         if (activeTabPath === path) {
           const lastTab = next[next.length - 1];
           setActiveTabPath(lastTab ? lastTab.path : null);
@@ -1604,18 +1630,34 @@ export function App() {
         return next;
       });
     },
-    [activeTabPath, teardownDocumentIntelligence],
+    [activeTabPath, secondaryTabPath, teardownDocumentIntelligence],
   );
+
+  const handleTogglePinTab = useCallback((path: string) => {
+    const next = new Set(pinnedTabPathsRef.current);
+    if (next.has(path)) next.delete(path);
+    else next.add(path);
+    pinnedTabPathsRef.current = next;
+    setPinnedTabPaths(next);
+  }, []);
 
   const handleCloseOtherTabs = useCallback(
     (keepPath: string) => {
       setOpenTabs((prev) => {
+        const pinnedPaths = pinnedTabPathsRef.current;
+        const retainedPaths = new Set([keepPath, ...pinnedPaths]);
         for (const tab of prev) {
-          if (tab.path !== keepPath) {
+          if (!retainedPaths.has(tab.path)) {
             teardownDocumentIntelligence(tab.path);
           }
         }
-        return prev.filter((tab) => tab.path === keepPath);
+        setSecondaryTabPath((current) =>
+          current && current !== keepPath && retainedPaths.has(current)
+            ? current
+            : null,
+        );
+        setActivePaneId('primary');
+        return prev.filter((tab) => retainedPaths.has(tab.path));
       });
       setActiveTabPath(keepPath);
     },
@@ -1624,35 +1666,62 @@ export function App() {
 
   const handleCloseAllTabs = useCallback(() => {
     setOpenTabs((prev) => {
+      const pinnedPaths = pinnedTabPathsRef.current;
+      const remaining = prev.filter((tab) => pinnedPaths.has(tab.path));
       for (const tab of prev) {
-        teardownDocumentIntelligence(tab.path);
+        if (!pinnedPaths.has(tab.path)) teardownDocumentIntelligence(tab.path);
       }
-      return [];
+      const nextPrimary =
+        remaining.find(
+          (tab) => tab.path === activeTabPath && tab.path !== secondaryTabPath,
+        ) ??
+        remaining.find((tab) => tab.path !== secondaryTabPath) ??
+        remaining[0] ??
+        null;
+      const nextSecondary =
+        secondaryTabPath &&
+        secondaryTabPath !== nextPrimary?.path &&
+        remaining.some((tab) => tab.path === secondaryTabPath)
+          ? secondaryTabPath
+          : null;
+      setActiveTabPath(nextPrimary?.path ?? null);
+      setSecondaryTabPath(nextSecondary);
+      if (!nextSecondary) setActivePaneId('primary');
+      return remaining;
     });
-    setActiveTabPath(null);
-  }, [teardownDocumentIntelligence]);
+  }, [activeTabPath, secondaryTabPath, teardownDocumentIntelligence]);
 
   const handleSwitchTabByDelta = useCallback(
     (delta: 1 | -1) => {
-      if (openTabs.length <= 1) return;
-      const currentIdx = openTabs.findIndex((tab) => tab.path === activeTabPath);
+      const orderedTabs = [...openTabs].sort(
+        (left, right) =>
+          Number(pinnedTabPaths.has(right.path)) -
+          Number(pinnedTabPaths.has(left.path)),
+      );
+      if (orderedTabs.length <= 1) return;
+      const currentIdx = orderedTabs.findIndex((tab) => tab.path === activeTabPath);
       const nextIdx =
         currentIdx < 0
           ? 0
-          : (currentIdx + delta + openTabs.length) % openTabs.length;
-      setActiveTabPath(openTabs[nextIdx].path);
+          : (currentIdx + delta + orderedTabs.length) % orderedTabs.length;
+      setActiveTabPath(orderedTabs[nextIdx].path);
     },
-    [activeTabPath, openTabs],
+    [activeTabPath, openTabs, pinnedTabPaths],
   );
 
   const handleSwitchTabByIndex = useCallback(
     (index: number) => {
-      const target = openTabs[index];
+      const orderedTabs = [...openTabs].sort(
+        (left, right) =>
+          Number(pinnedTabPaths.has(right.path)) -
+          Number(pinnedTabPaths.has(left.path)),
+      );
+      const target = orderedTabs[index];
       if (target) {
         setActiveTabPath(target.path);
       }
     },
-    [openTabs],
+    [openTabs, pinnedTabPaths],
   );
 
   const handleSaveTab = useCallback(
@@ -1819,6 +1888,13 @@ export function App() {
       );
       if (stillOpen) {
         const wasActive = activeTabPathRef.current === sourcePath;
+        if (pinnedTabPathsRef.current.has(sourcePath)) {
+          const nextPinnedPaths = new Set(pinnedTabPathsRef.current);
+          nextPinnedPaths.delete(sourcePath);
+          nextPinnedPaths.add(saved.path);
+          pinnedTabPathsRef.current = nextPinnedPaths;
+          setPinnedTabPaths(nextPinnedPaths);
+        }
         teardownDocumentIntelligence(sourcePath);
         latestContentsRef.current.delete(sourcePath);
         latestContentsRef.current.set(saved.path, latestContent);
@@ -3154,6 +3230,7 @@ export function App() {
             onSetSecondaryTabPath={setSecondaryTabPath}
             workspacePath={workspace ? workspace.path : null}
             tabs={openTabs}
+            pinnedTabPaths={pinnedTabPaths}
             activeTabPath={activeTabPath}
             themePreference={themePreference}
             editorSettings={settings.editor}
@@ -3173,6 +3250,7 @@ export function App() {
             }
             onSelectTab={setActiveTabPath}
             onCloseTab={handleCloseTab}
+            onTogglePinTab={handleTogglePinTab}
             onCloseOtherTabs={handleCloseOtherTabs}
             onCloseAllTabs={handleCloseAllTabs}
             onDirtyChange={handleDirtyChange}
