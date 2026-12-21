@@ -51,6 +51,7 @@ import {
   lspDidOpen,
   lspDidSave,
   LspDiagnosticItem,
+  LspStartStatus,
   LspLocation,
   onLspDiagnostics,
   onWindowCloseRequested,
@@ -303,7 +304,9 @@ export function App() {
   const [diagnosticsByPath, setDiagnosticsByPath] = useState<
     Record<string, LspDiagnosticItem[]>
   >({});
-  const [lspServerMessage, setLspServerMessage] = useState<string | null>(null);
+  const [lspStatusesByPath, setLspStatusesByPath] = useState<
+    Record<string, LspStartStatus>
+  >({});
 
   const [gitStatus, setGitStatus] = useState<GitStatusSummary | null>(null);
   const [isGitLoading, setIsGitLoading] = useState(false);
@@ -769,13 +772,24 @@ export function App() {
       try {
         const status = await lspDidOpen(path, content);
         if (documentEpochsRef.current.get(path) !== documentEpoch) return;
-        if (!status.available && status.message) {
-          setLspServerMessage(status.message);
-        } else if (status.available) {
-          setLspServerMessage(null);
-        }
+        setLspStatusesByPath((previous) => ({ ...previous, [path]: status }));
       } catch {
-        // Kegagalan koneksi LSP tidak menghalangi penyuntingan berkas
+        if (documentEpochsRef.current.get(path) === documentEpoch) {
+          setLspStatusesByPath((previous) => ({
+            ...previous,
+            [path]: {
+              available: false,
+              serverName: 'unknown',
+              capabilities: {
+                diagnostics: false,
+                completion: false,
+                hover: false,
+                definition: false,
+              },
+              message: 'Gagal menghubungkan ke server bahasa.',
+            },
+          }));
+        }
       }
     },
     [bumpDocumentEpoch],
@@ -796,6 +810,11 @@ export function App() {
       });
       setDiagnosticsByPath((prev) => {
         const next = { ...prev };
+        delete next[path];
+        return next;
+      });
+      setLspStatusesByPath((previous) => {
+        const next = { ...previous };
         delete next[path];
         return next;
       });
@@ -895,7 +914,7 @@ export function App() {
     setConflictsByPath({});
     setSymbolsByPath({});
     setDiagnosticsByPath({});
-    setLspServerMessage(null);
+    setLspStatusesByPath({});
     setGitStatus(null);
     setGitError(null);
     setIsGitLoading(false);
@@ -2499,6 +2518,12 @@ export function App() {
 
   const activeDocument =
     openTabs.find((tab) => tab.path === activeTabPath) ?? null;
+  const activeLspPath = activePaneId === 'secondary'
+    ? secondaryTabPath
+    : activeDocument?.path ?? null;
+  const activeLspStatus = activeLspPath
+    ? lspStatusesByPath[activeLspPath] ?? null
+    : null;
   const activeDocumentContent = activeDocument
     ? latestContentsRef.current.get(activeDocument.path) ?? activeDocument.content
     : null;
@@ -3238,6 +3263,14 @@ export function App() {
             conflict={activeTabPath ? conflictsByPath[activeTabPath] ?? null : null}
             externalDiff={externalDiff}
             diagnostics={activeDiagnostics}
+            lspStatusesByPath={lspStatusesByPath}
+            onLspRequestError={(path, message) =>
+              setLspStatusesByPath((previous) => {
+                const current = previous[path];
+                if (!current) return previous;
+                return { ...previous, [path]: { ...current, message } };
+              })
+            }
             symbols={activeSymbols}
             jumpTarget={jumpTarget}
             actionRequest={editorActionRequest}
@@ -3280,7 +3313,7 @@ export function App() {
               terminalSettings={settings.terminal}
               activeTab={bottomPanelTab}
               diagnostics={allDiagnostics}
-              lspMessage={lspServerMessage}
+              lspStatus={activeLspStatus}
               commandRequest={terminalCommandRequest}
               terminalFocusNonce={terminalFocusNonce}
               onSelectTab={setBottomPanelTab}

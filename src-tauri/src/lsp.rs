@@ -15,6 +15,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 const LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const LSP_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LspServerKind {
@@ -33,41 +34,133 @@ enum LspServerKind {
     Zig,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LspServerCommand {
+    name: &'static str,
+    args: &'static [&'static str],
+    capabilities: LspServerCapabilities,
+}
+
 impl LspServerKind {
-    fn binary_name(self) -> &'static str {
+    fn candidates(self) -> &'static [LspServerCommand] {
+        const FULL: LspServerCapabilities = LspServerCapabilities {
+            diagnostics: true,
+            completion: true,
+            hover: true,
+            definition: true,
+        };
+        const DIAGNOSTICS_ONLY: LspServerCapabilities = LspServerCapabilities {
+            diagnostics: true,
+            completion: false,
+            hover: false,
+            definition: false,
+        };
+        const PYTHON: &[LspServerCommand] = &[
+            LspServerCommand {
+                name: "pyright-langserver",
+                args: &["--stdio"],
+                capabilities: FULL,
+            },
+            LspServerCommand {
+                name: "pylsp",
+                args: &[],
+                capabilities: FULL,
+            },
+            LspServerCommand {
+                name: "ruff",
+                args: &["server"],
+                capabilities: DIAGNOSTICS_ONLY,
+            },
+        ];
         match self {
-            LspServerKind::Rust => "rust-analyzer",
-            LspServerKind::TypeScript => "typescript-language-server",
-            LspServerKind::Python => "pyright-langserver",
-            LspServerKind::Go => "gopls",
-            LspServerKind::CCpp => "clangd",
-            LspServerKind::Html => "vscode-html-language-server",
-            LspServerKind::Css => "vscode-css-language-server",
-            LspServerKind::Json => "vscode-json-language-server",
-            LspServerKind::Yaml => "yaml-language-server",
-            LspServerKind::Toml => "taplo",
-            LspServerKind::Bash => "bash-language-server",
-            LspServerKind::Lua => "lua-language-server",
-            LspServerKind::Zig => "zls",
+            LspServerKind::Python => PYTHON,
+            LspServerKind::Rust => &[LspServerCommand {
+                name: "rust-analyzer",
+                args: &[],
+                capabilities: FULL,
+            }],
+            LspServerKind::TypeScript => &[LspServerCommand {
+                name: "typescript-language-server",
+                args: &["--stdio"],
+                capabilities: FULL,
+            }],
+            LspServerKind::Go => &[LspServerCommand {
+                name: "gopls",
+                args: &[],
+                capabilities: FULL,
+            }],
+            LspServerKind::CCpp => &[LspServerCommand {
+                name: "clangd",
+                args: &[],
+                capabilities: FULL,
+            }],
+            LspServerKind::Html => &[LspServerCommand {
+                name: "vscode-html-language-server",
+                args: &["--stdio"],
+                capabilities: FULL,
+            }],
+            LspServerKind::Css => &[LspServerCommand {
+                name: "vscode-css-language-server",
+                args: &["--stdio"],
+                capabilities: FULL,
+            }],
+            LspServerKind::Json => &[LspServerCommand {
+                name: "vscode-json-language-server",
+                args: &["--stdio"],
+                capabilities: FULL,
+            }],
+            LspServerKind::Yaml => &[LspServerCommand {
+                name: "yaml-language-server",
+                args: &["--stdio"],
+                capabilities: FULL,
+            }],
+            LspServerKind::Toml => &[LspServerCommand {
+                name: "taplo",
+                args: &["lsp", "stdio"],
+                capabilities: FULL,
+            }],
+            LspServerKind::Bash => &[LspServerCommand {
+                name: "bash-language-server",
+                args: &["start"],
+                capabilities: FULL,
+            }],
+            LspServerKind::Lua => &[LspServerCommand {
+                name: "lua-language-server",
+                args: &[],
+                capabilities: FULL,
+            }],
+            LspServerKind::Zig => &[LspServerCommand {
+                name: "zls",
+                args: &[],
+                capabilities: FULL,
+            }],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LspServerCapabilities {
+    pub diagnostics: bool,
+    pub completion: bool,
+    pub hover: bool,
+    pub definition: bool,
+}
+
+impl LspServerCapabilities {
+    const fn none() -> Self {
+        Self {
+            diagnostics: false,
+            completion: false,
+            hover: false,
+            definition: false,
         }
     }
 
-    fn binary_args(self) -> &'static [&'static str] {
-        match self {
-            LspServerKind::Rust => &[],
-            LspServerKind::TypeScript => &["--stdio"],
-            LspServerKind::Python => &["--stdio"],
-            LspServerKind::Go => &[],
-            LspServerKind::CCpp => &[],
-            LspServerKind::Html => &["--stdio"],
-            LspServerKind::Css => &["--stdio"],
-            LspServerKind::Json => &["--stdio"],
-            LspServerKind::Yaml => &["--stdio"],
-            LspServerKind::Toml => &["lsp", "stdio"],
-            LspServerKind::Bash => &["start"],
-            LspServerKind::Lua => &[],
-            LspServerKind::Zig => &[],
-        }
+    fn diagnostic_only_message(self) -> Option<String> {
+        (self.diagnostics && !self.completion).then(|| {
+            "Server aktif; hanya diagnostik tersedia, completion tidak didukung.".to_string()
+        })
     }
 }
 
@@ -76,6 +169,7 @@ impl LspServerKind {
 pub struct LspStartStatus {
     pub available: bool,
     pub server_name: String,
+    pub capabilities: LspServerCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
@@ -141,6 +235,8 @@ pub struct LspLocation {
 }
 
 struct ActiveLspProcess {
+    server_name: String,
+    capabilities: LspServerCapabilities,
     workspace_root: PathBuf,
     stdin: Arc<Mutex<ChildStdin>>,
     alive: Arc<AtomicBool>,
@@ -201,36 +297,10 @@ impl ActiveLspProcess {
     }
 
     fn shutdown_and_kill(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
         if let Ok(mut pending_guard) = self.pending.lock() {
             pending_guard.clear();
         }
-
-        if self.alive.swap(false, Ordering::SeqCst) {
-            if let Ok(mut stdin_guard) = self.stdin.lock() {
-                let shutdown_req = json!({
-                    "jsonrpc": "2.0",
-                    "id": 999_999,
-                    "method": "shutdown",
-                    "params": Value::Null
-                });
-                if let Ok(body) = serde_json::to_string(&shutdown_req) {
-                    let frame = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
-                    let _ = stdin_guard.write_all(frame.as_bytes());
-                }
-
-                let exit_notif = json!({
-                    "jsonrpc": "2.0",
-                    "method": "exit",
-                    "params": Value::Null
-                });
-                if let Ok(body) = serde_json::to_string(&exit_notif) {
-                    let frame = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
-                    let _ = stdin_guard.write_all(frame.as_bytes());
-                }
-                let _ = stdin_guard.flush();
-            }
-        }
-
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -263,192 +333,237 @@ impl LspManager {
         workspace_root: &Path,
         kind: LspServerKind,
     ) -> Result<LspStartStatus, CommandError> {
-        let server_name = kind.binary_name().to_string();
-
         if let Some(reason) = self.missing_binaries.get(&kind) {
             return Ok(LspStartStatus {
                 available: false,
-                server_name,
+                server_name: kind
+                    .candidates()
+                    .first()
+                    .map(|candidate| candidate.name.to_string())
+                    .unwrap_or_else(|| "none".to_string()),
+                capabilities: LspServerCapabilities::none(),
                 message: Some(reason.clone()),
             });
         }
 
         let needs_restart = match self.servers.get(&kind) {
-            Some(proc) => {
-                !proc.alive.load(Ordering::SeqCst) || proc.workspace_root != workspace_root
+            Some(process) => {
+                !process.alive.load(Ordering::SeqCst) || process.workspace_root != workspace_root
             }
             None => true,
         };
 
         if !needs_restart {
-            return Ok(LspStartStatus {
-                available: true,
-                server_name,
-                message: None,
-            });
+            if let Some(process) = self.servers.get(&kind) {
+                return Ok(LspStartStatus {
+                    available: true,
+                    server_name: process.server_name.clone(),
+                    capabilities: process.capabilities,
+                    message: None,
+                });
+            }
         }
 
         if let Some(mut stale) = self.servers.remove(&kind) {
             stale.shutdown_and_kill();
         }
 
-        let mut cmd = Command::new(kind.binary_name());
-        cmd.args(kind.binary_args())
-            .current_dir(workspace_root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = match cmd.spawn() {
-            Ok(spawned) => spawned,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                let msg = format!(
-                    "Binary '{}' tidak ditemukan di PATH Fedora.",
-                    kind.binary_name()
-                );
-                self.missing_binaries.insert(kind, msg.clone());
-                return Ok(LspStartStatus {
-                    available: false,
-                    server_name,
-                    message: Some(msg),
-                });
-            }
-            Err(_) => {
-                return Err(CommandError::new(
-                    "LSP_SPAWN_ERROR",
-                    format!("Gagal menjalankan server bahasa '{}'.", kind.binary_name()),
-                ));
-            }
-        };
-
-        let Some(stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(CommandError::new(
-                "LSP_IO_ERROR",
-                "Saluran stdin server bahasa tidak tersedia.",
-            ));
-        };
-
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(CommandError::new(
-                "LSP_IO_ERROR",
-                "Saluran stdout server bahasa tidak tersedia.",
-            ));
-        };
-
-        if let Some(stderr) = child.stderr.take() {
-            thread::spawn(move || {
-                let mut reader = BufReader::new(stderr);
-                let mut sink = String::new();
-                while let Ok(bytes) = reader.read_line(&mut sink) {
-                    if bytes == 0 {
-                        break;
-                    }
-                    sink.clear();
+        let candidates = kind.candidates();
+        let mut all_missing = true;
+        let mut failures = Vec::new();
+        for candidate in candidates {
+            let request_id = self.alloc_request_id();
+            match start_lsp_candidate(app, workspace_root, *candidate, request_id) {
+                Ok(process) => {
+                    let status = LspStartStatus {
+                        available: true,
+                        server_name: process.server_name.clone(),
+                        capabilities: process.capabilities,
+                        message: process.capabilities.diagnostic_only_message(),
+                    };
+                    self.servers.insert(kind, process);
+                    self.missing_binaries.remove(&kind);
+                    return Ok(status);
                 }
-            });
+                Err(StartCandidateError::Missing) => {
+                    failures.push(format!("{} tidak ditemukan di PATH.", candidate.name));
+                }
+                Err(StartCandidateError::Failed(reason)) => {
+                    all_missing = false;
+                    failures.push(format!(
+                        "{} gagal diinisialisasi: {}",
+                        candidate.name, reason
+                    ));
+                }
+            }
         }
 
-        let stdin_arc = Arc::new(Mutex::new(stdin));
-        let alive_arc = Arc::new(AtomicBool::new(true));
-        let pending_arc = Arc::new(Mutex::new(HashMap::new()));
-
-        let reader_app = app.clone();
-        let reader_root = workspace_root.to_path_buf();
-        let reader_stdin = Arc::clone(&stdin_arc);
-        let reader_alive = Arc::clone(&alive_arc);
-        let reader_pending = Arc::clone(&pending_arc);
-
-        thread::spawn(move || {
-            run_lsp_stdout_loop(
-                stdout,
-                reader_app,
-                reader_root,
-                reader_stdin,
-                reader_alive,
-                reader_pending,
-            );
-        });
-
-        let process = ActiveLspProcess {
-            workspace_root: workspace_root.to_path_buf(),
-            stdin: stdin_arc,
-            alive: alive_arc,
-            pending: pending_arc,
-            child,
+        let message = if all_missing {
+            format!(
+                "Tidak ada server LSP yang didukung terpasang. {}",
+                failures.join(" ")
+            )
+        } else {
+            failures.join(" ")
         };
+        if all_missing {
+            self.missing_binaries.insert(kind, message.clone());
+        }
+        Ok(LspStartStatus {
+            available: false,
+            server_name: candidates
+                .first()
+                .map(|candidate| candidate.name.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            capabilities: LspServerCapabilities::none(),
+            message: Some(message),
+        })
+    }
+}
 
-        let init_id = self.alloc_request_id();
-        let root_uri = path_to_file_uri(workspace_root);
-        let workspace_name = workspace_root
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "workspace".to_string());
+#[derive(Debug)]
+enum StartCandidateError {
+    Missing,
+    Failed(&'static str),
+}
 
-        let initialize_request = json!({
-            "jsonrpc": "2.0",
-            "id": init_id,
-            "method": "initialize",
-            "params": {
-                "processId": std::process::id(),
-                "rootUri": root_uri,
-                "workspaceFolders": [
-                    {
-                        "uri": path_to_file_uri(workspace_root),
-                        "name": workspace_name
-                    }
-                ],
-                "capabilities": {
-                    "textDocument": {
-                        "synchronization": {
-                            "dynamicRegistration": false,
-                            "willSave": false,
-                            "willSaveWaitUntil": false,
-                            "didSave": true
-                        },
-                        "publishDiagnostics": {
-                            "relatedInformation": false
-                        },
-                        "completion": {
-                            "dynamicRegistration": false,
-                            "completionItem": {
-                                "snippetSupport": false,
-                                "documentationFormat": ["markdown", "plaintext"]
-                            }
-                        },
-                        "hover": {
-                            "dynamicRegistration": false,
-                            "contentFormat": ["markdown", "plaintext"]
-                        },
-                        "definition": {
-                            "dynamicRegistration": false,
-                            "linkSupport": true
+fn start_lsp_candidate(
+    app: &AppHandle,
+    workspace_root: &Path,
+    command: LspServerCommand,
+    init_id: i64,
+) -> Result<ActiveLspProcess, StartCandidateError> {
+    let mut child = match Command::new(command.name)
+        .args(command.args)
+        .current_dir(workspace_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(StartCandidateError::Missing);
+        }
+        Err(_) => {
+            return Err(StartCandidateError::Failed(
+                "proses tidak dapat dijalankan.",
+            ))
+        }
+    };
+
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(StartCandidateError::Failed("saluran input tidak tersedia."));
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(StartCandidateError::Failed(
+            "saluran output tidak tersedia.",
+        ));
+    };
+
+    if let Some(stderr) = child.stderr.take() {
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            while let Ok(bytes) = reader.read_line(&mut line) {
+                if bytes == 0 {
+                    break;
+                }
+                line.clear();
+            }
+        });
+    }
+
+    let stdin = Arc::new(Mutex::new(stdin));
+    let alive = Arc::new(AtomicBool::new(true));
+    let pending = Arc::new(Mutex::new(HashMap::new()));
+    let reader_stdin = Arc::clone(&stdin);
+    let reader_alive = Arc::clone(&alive);
+    let reader_pending = Arc::clone(&pending);
+    let reader_app = app.clone();
+    let reader_root = workspace_root.to_path_buf();
+    thread::spawn(move || {
+        run_lsp_stdout_loop(
+            stdout,
+            reader_app,
+            reader_root,
+            reader_stdin,
+            reader_alive,
+            reader_pending,
+        );
+    });
+
+    let mut process = ActiveLspProcess {
+        server_name: command.name.to_string(),
+        capabilities: command.capabilities,
+        workspace_root: workspace_root.to_path_buf(),
+        stdin,
+        alive,
+        pending,
+        child,
+    };
+    let response = match process.register_pending(init_id) {
+        Ok(receiver) => {
+            let root_uri = path_to_file_uri(workspace_root);
+            let workspace_name = workspace_root
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "workspace".to_string());
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": init_id,
+                "method": "initialize",
+                "params": {
+                    "processId": std::process::id(),
+                    "rootUri": root_uri,
+                    "workspaceFolders": [{ "uri": path_to_file_uri(workspace_root), "name": workspace_name }],
+                    "capabilities": {
+                        "textDocument": {
+                            "synchronization": { "dynamicRegistration": false, "willSave": false, "willSaveWaitUntil": false, "didSave": true },
+                            "publishDiagnostics": { "relatedInformation": false },
+                            "completion": { "dynamicRegistration": false, "completionItem": { "snippetSupport": false, "documentationFormat": ["markdown", "plaintext"] } },
+                            "hover": { "dynamicRegistration": false, "contentFormat": ["markdown", "plaintext"] },
+                            "definition": { "dynamicRegistration": false, "linkSupport": true }
                         }
                     }
                 }
+            });
+            if process.send_message(&request).is_err() {
+                process.shutdown_and_kill();
+                return Err(StartCandidateError::Failed("gagal mengirim handshake."));
             }
-        });
-
-        process.send_message(&initialize_request)?;
-
-        let initialized_notification = json!({
-            "jsonrpc": "2.0",
-            "method": "initialized",
-            "params": {}
-        });
-        process.send_message(&initialized_notification)?;
-
-        self.servers.insert(kind, process);
-
-        Ok(LspStartStatus {
-            available: true,
-            server_name,
-            message: None,
-        })
+            match receiver.recv_timeout(LSP_INITIALIZE_TIMEOUT) {
+                Ok(response) if response.get("error").is_none() => Ok(()),
+                Ok(_) => Err(StartCandidateError::Failed("server menolak handshake.")),
+                Err(mpsc::RecvTimeoutError::Timeout) => Err(StartCandidateError::Failed(
+                    "handshake timeout setelah 5 detik.",
+                )),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(StartCandidateError::Failed(
+                    "server terputus saat handshake.",
+                )),
+            }
+        }
+        Err(_) => Err(StartCandidateError::Failed(
+            "antrean handshake tidak tersedia.",
+        )),
+    };
+    if let Err(error) = response {
+        process.shutdown_and_kill();
+        return Err(error);
     }
+
+    let initialized = json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
+    if process.send_message(&initialized).is_err() {
+        process.shutdown_and_kill();
+        return Err(StartCandidateError::Failed(
+            "gagal menyelesaikan inisialisasi.",
+        ));
+    }
+    Ok(process)
 }
 
 fn run_lsp_stdout_loop(
@@ -568,6 +683,13 @@ fn send_lsp_request(
             return Ok(None);
         };
 
+        if method == "textDocument/completion" && !process.capabilities.completion {
+            return Err(CommandError::new(
+                "LSP_UNSUPPORTED_CAPABILITY",
+                "Server bahasa aktif tidak menyediakan completion.",
+            ));
+        }
+
         let rx = process.register_pending(req_id)?;
         let pending_arc = Arc::clone(&process.pending);
 
@@ -588,21 +710,27 @@ fn send_lsp_request(
 
     match rx.recv_timeout(LSP_REQUEST_TIMEOUT) {
         Ok(response) => {
-            if let Some(error_obj) = response.get("error") {
-                let msg = error_obj
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Permintaan LSP ditolak oleh server bahasa.");
-                return Err(CommandError::new("LSP_REQUEST_ERROR", msg));
+            if response.get("error").is_some() {
+                return Err(CommandError::new(
+                    "LSP_REQUEST_ERROR",
+                    "Server bahasa menolak permintaan.",
+                ));
             }
             Ok(response.get("result").cloned())
         }
-        Err(_) => {
+        Err(mpsc::RecvTimeoutError::Timeout) => {
             if let Ok(mut guard) = pending_arc.lock() {
                 guard.remove(&req_id);
             }
-            Ok(None)
+            Err(CommandError::new(
+                "LSP_REQUEST_TIMEOUT",
+                "Server bahasa tidak merespons dalam 5 detik.",
+            ))
         }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(CommandError::new(
+            "LSP_DISCONNECTED",
+            "Koneksi ke server bahasa terputus.",
+        )),
     }
 }
 
@@ -960,6 +1088,7 @@ pub async fn lsp_did_open(
         return Ok(LspStartStatus {
             available: false,
             server_name: "none".to_string(),
+            capabilities: LspServerCapabilities::none(),
             message: None,
         });
     };

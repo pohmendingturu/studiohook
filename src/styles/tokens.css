@@ -2209,12 +2209,16 @@ textarea:focus-visible {
 }
 
 .problems-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   padding: 6px 8px;
   margin-bottom: 4px;
   border-radius: 4px;
   background-color: var(--surface-sidebar);
   border: 1px solid var(--gb-bg2);
   color: var(--gb-yellow);
+  font-size: 13px;
 }
 
 .problems-empty {

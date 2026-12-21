@@ -138,7 +138,15 @@ export interface WorkspaceSymbolResult {
 export interface LspStartStatus {
   available: boolean;
   serverName: string;
+  capabilities: LspServerCapabilities;
   message?: string;
+}
+
+export interface LspServerCapabilities {
+  diagnostics: boolean;
+  completion: boolean;
+  hover: boolean;
+  definition: boolean;
 }
 
 export interface LspDiagnosticItem {
@@ -738,6 +746,12 @@ export async function lspDidOpen(
     return {
       available: false,
       serverName: 'none',
+      capabilities: {
+        diagnostics: false,
+        completion: false,
+        hover: false,
+        definition: false,
+      },
     };
   }
   return invoke<LspStartStatus>('lsp_did_open', { filePath, content });

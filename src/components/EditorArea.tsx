@@ -57,6 +57,7 @@ import {
   lspCompletion,
   lspDefinition,
   LspDiagnosticItem,
+  LspStartStatus,
   LspLocation,
   lspHover,
   TextEditDelta,
@@ -122,6 +123,8 @@ interface EditorAreaProps {
     error: string | null;
   } | null;
   diagnostics: LspDiagnosticItem[];
+  lspStatusesByPath: Record<string, LspStartStatus>;
+  onLspRequestError: (path: string, message: string) => void;
   symbols: DocumentSymbolNode[];
   jumpTarget: EditorJumpTarget | null;
   actionRequest?: EditorActionRequest | null;
@@ -634,6 +637,23 @@ function mapLspDiagnosticsToCodeMirror(
   return result;
 }
 
+function lspCompletionFailureMessage(error: unknown): string {
+  if (typeof error !== 'object' || error === null || !('code' in error)) {
+    return 'Permintaan auto-completion gagal.';
+  }
+  const code = error.code;
+  if (code === 'LSP_REQUEST_TIMEOUT') {
+    return 'Server bahasa tidak merespons auto-completion dalam 5 detik.';
+  }
+  if (code === 'LSP_DISCONNECTED') {
+    return 'Koneksi ke server bahasa terputus saat auto-completion.';
+  }
+  if (code === 'LSP_UNSUPPORTED_CAPABILITY') {
+    return 'Server bahasa aktif tidak menyediakan auto-completion.';
+  }
+  return 'Permintaan auto-completion gagal pada server bahasa.';
+}
+
 function EditorPane({
   workspacePath,
   tabs,
@@ -645,6 +665,8 @@ function EditorPane({
   conflict,
   externalDiff,
   diagnostics,
+  lspStatusesByPath,
+  onLspRequestError,
   symbols,
   jumpTarget,
   actionRequest,
@@ -673,6 +695,10 @@ function EditorPane({
   const [contextMenu, setContextMenu] = useState<EditorContextMenuState | null>(null);
 
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const lspStatusesRef = useRef(lspStatusesByPath);
+  const onLspRequestErrorRef = useRef(onLspRequestError);
+  lspStatusesRef.current = lspStatusesByPath;
+  onLspRequestErrorRef.current = onLspRequestError;
   const viewRef = useRef<EditorView | null>(null);
   const lastExternalDiffPathRef = useRef<string | null>(null);
   const languageCompartmentRef = useRef(new Compartment());
@@ -823,6 +849,10 @@ function EditorPane({
     ): Promise<CompletionResult | null> => {
       const path = activePathRef.current;
       if (!path) return null;
+      const serverStatus = lspStatusesRef.current[path];
+      if (serverStatus && (!serverStatus.available || !serverStatus.capabilities.completion)) {
+        return null;
+      }
 
       const word = context.matchBefore(/[\w$]+/);
       const isTriggerChar =
@@ -851,7 +881,8 @@ function EditorPane({
           from: word ? word.from : context.pos,
           options,
         };
-      } catch {
+      } catch (error) {
+        onLspRequestErrorRef.current(path, lspCompletionFailureMessage(error));
         return null;
       }
     };
