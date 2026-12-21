@@ -2303,6 +2303,12 @@ textarea:focus-visible {
   color: var(--rh-orange);
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .statusbar-btn {
+    transition: none;
+  }
+}
+
 /* Right-Click Context Menu */
 .context-menu {
   position: fixed;

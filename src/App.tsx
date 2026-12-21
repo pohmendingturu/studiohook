@@ -2423,6 +2423,20 @@ export function App() {
 
   const activeDocument =
     openTabs.find((tab) => tab.path === activeTabPath) ?? null;
+  const activeDocumentContent = activeDocument
+    ? latestContentsRef.current.get(activeDocument.path) ?? activeDocument.content
+    : null;
+  const hasCrLf = activeDocumentContent?.includes('\r\n') ?? false;
+  const hasLf = activeDocumentContent
+    ? activeDocumentContent.replace(/\r\n/g, '').includes('\n')
+    : false;
+  const lineEnding = !activeDocument
+    ? '—'
+    : hasCrLf && hasLf
+      ? 'Mixed'
+      : hasCrLf
+        ? 'CRLF'
+        : 'LF';
 
   const activeSymbols = useMemo(
     () => (activeTabPath ? symbolsByPath[activeTabPath] ?? [] : []),
@@ -3208,6 +3222,7 @@ export function App() {
         sessionType={runtimeEnv.sessionType}
         desktopEnvironment={runtimeEnv.desktopEnvironment}
         language={activeDocument ? activeDocument.language : 'Plain Text'}
+        lineEnding={lineEnding}
         cursorLine={cursorPosition.line}
         cursorColumn={cursorPosition.column}
         errorCount={diagnosticCounts.errors}

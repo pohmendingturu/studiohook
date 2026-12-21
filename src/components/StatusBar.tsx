@@ -18,6 +18,7 @@ interface StatusBarProps {
   sessionType: string;
   desktopEnvironment: string;
   language: string;
+  lineEnding: 'LF' | 'CRLF' | 'Mixed' | '—';
   cursorLine: number;
   cursorColumn: number;
   errorCount: number;
@@ -38,6 +39,7 @@ export function StatusBar({
   sessionType,
   desktopEnvironment,
   language,
+  lineEnding,
   cursorLine,
   cursorColumn,
   errorCount,
@@ -113,13 +115,13 @@ export function StatusBar({
       </div>
 
       <div className="statusbar-group">
-        <span>
+        <span aria-label={`Posisi kursor: baris ${cursorLine}, kolom ${cursorColumn}`}>
           Ln {cursorLine}, Col {cursorColumn}
         </span>
         <span>Spaces: 2</span>
-        <span>UTF-8</span>
-        <span>LF</span>
-        <span className="statusbar-item">
+        <span className="statusbar-item" aria-label="Encoding berkas: UTF-8" title="Encoding berkas: UTF-8">UTF-8</span>
+        <span className="statusbar-item" aria-label={`Akhir baris: ${lineEnding}`} title={`Akhir baris: ${lineEnding}`}>{lineEnding}</span>
+        <span className="statusbar-item" aria-label={`Bahasa berkas: ${language}`} title={`Bahasa berkas: ${language}`}>
           <Braces size={13} />
           <span>{language}</span>
         </span>
