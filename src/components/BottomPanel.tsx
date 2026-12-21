@@ -17,6 +17,8 @@ import {
   spawnPty,
   writePty,
   killPty,
+  readClipboardText,
+  writeClipboardText,
 } from '../lib/ipc';
 import { ThemePreference } from './TitleBar';
 
@@ -68,7 +70,21 @@ function TerminalSessionView({ id, active, settings, theme, commandRequest }: { 
     void onPtyOutput((event) => { if (!disposed && event.terminalId === id) term.write(event.data); }).then((off) => { if (disposed) off(); else offOutput = off; });
     void onPtyExit((event) => { if (!disposed && event.terminalId === id) term.writeln('\\r\\n[Sesi shell selesai]'); }).then((off) => { if (disposed) off(); else offExit = off; });
     const data = term.onData((value) => void writePty(id, value));
-    term.attachCustomKeyEventHandler((event) => { if (event.type === 'keydown' && event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'v') { event.preventDefault(); void navigator.clipboard.readText().then((text) => void writePty(id, text)).catch(() => {}); return false; } return true; });
+    term.attachCustomKeyEventHandler((event) => {
+      if (event.type !== 'keydown' || !event.ctrlKey || !event.shiftKey || event.altKey) return true;
+      const key = event.key.toLowerCase();
+      if (key === 'c' && term.hasSelection()) {
+        event.preventDefault();
+        void writeClipboardText(term.getSelection()).catch(() => {});
+        return false;
+      }
+      if (key === 'v') {
+        event.preventDefault();
+        void readClipboardText().then((text) => { if (text) return writePty(id, text); }).catch(() => {});
+        return false;
+      }
+      return true;
+    });
     const observer = new ResizeObserver(() => { if (!disposed && element.offsetParent !== null) { addon.fit(); void resizePty(id, term.cols, term.rows); } }); observer.observe(element);
     addon.fit(); void spawnPty(id, term.cols, term.rows).catch(() => term.writeln('\\r\\n[Gagal memulai shell terminal.]'));
     return () => { disposed = true; observer.disconnect(); data.dispose(); offOutput?.(); offExit?.(); term.dispose(); terminal.current = null; fit.current = null; void killPty(id); };

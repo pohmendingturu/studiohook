@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
 
 export interface CommandError {
   code: string;
@@ -661,6 +662,16 @@ export async function resizePty(terminalId: string, cols: number, rows: number):
 export async function killPty(terminalId: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke<void>('kill_pty', { terminalId });
+}
+
+export async function readClipboardText(): Promise<string> {
+  if (!isTauriRuntime()) return '';
+  return readText();
+}
+
+export async function writeClipboardText(text: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await writeText(text);
 }
 
 export async function onPtyOutput(
