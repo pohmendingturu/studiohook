@@ -1,3 +1,4 @@
+mod formatting;
 mod git;
 mod lsp;
 mod pty;
@@ -9,6 +10,7 @@ mod tree_sitter_outline;
 mod watcher;
 mod workspace;
 
+use formatting::format_document;
 use git::{
     get_git_status, git_checkout_branch, git_commit, git_create_branch, git_discard_file,
     git_fetch, git_get_diff, git_get_history, git_init_repo, git_list_branches, git_pull, git_push,
@@ -79,6 +81,7 @@ pub fn run() {
             get_runtime_environment,
             get_settings,
             save_settings,
+            format_document,
             open_workspace_folder,
             open_recent_project,
             close_workspace,

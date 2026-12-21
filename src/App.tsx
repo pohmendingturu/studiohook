@@ -67,6 +67,7 @@ import {
   recordActiveWorkspace,
   RuntimeEnvironment,
   saveSettings,
+  formatDocument,
   saveFileAs,
   saveWorkspaceSession,
   TextEditDelta,
@@ -1746,9 +1747,19 @@ export function App() {
   const handleSaveTab = useCallback(
     async (path: string, content: string) => {
       clearAutoSaveTimer(path);
+      let contentToSave = content;
+      if (settings.editor.formatOnSave) {
+        try {
+          const result = await formatDocument(path, content);
+          if (result.formatted) contentToSave = result.content;
+          else if (result.message) setEditorNotice({ id: Date.now(), message: `${result.message} Isi asli disimpan.` });
+        } catch {
+          setEditorNotice({ id: Date.now(), message: 'Formatter gagal. Isi asli tetap disimpan.' });
+        }
+      }
       markSelfWrite(path);
       try {
-        await writeFileContent(path, content);
+        await writeFileContent(path, contentToSave);
       } catch (error) {
         clearSelfWrite(path);
         showEditorNotice(error, 'Gagal menyimpan berkas.');
@@ -1760,17 +1771,19 @@ export function App() {
       setPathConflict(path, null);
       const latestText = latestContentsRef.current.get(path) ?? content;
       const stillDirty = latestText !== content;
+      if (!stillDirty) latestContentsRef.current.set(path, contentToSave);
       setOpenTabs((prev) =>
         prev.map((tab) =>
-          tab.path === path ? { ...tab, content, isDirty: stillDirty } : tab,
+          tab.path === path ? { ...tab, content: contentToSave, isDirty: stillDirty } : tab,
         ),
       );
-      void lspDidSave(path, content);
+      void lspDidSave(path, contentToSave);
       void refreshGitStatus();
       return true;
     },
     [
       clearAutoSaveTimer,
+      settings.editor.formatOnSave,
       clearSelfWrite,
       markSelfWrite,
       refreshGitStatus,

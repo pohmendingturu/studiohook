@@ -292,6 +292,21 @@ export function SettingsModal({
               />
               <span>Auto Rename Tag (HTML, JSX, XML)</span>
             </label>
+            <label className="settings-modal-check">
+              <input
+                type="checkbox"
+                checked={draft.editor.formatOnSave}
+                aria-label="Aktifkan Format on Save"
+                onChange={(event) => {
+                  const formatOnSave = event.currentTarget.checked;
+                  setDraft((current) => ({
+                    ...current,
+                    editor: { ...current.editor, formatOnSave },
+                  }));
+                }}
+              />
+              <span>Format on Save</span>
+            </label>
           </section>
 
           <section className="settings-modal-section">

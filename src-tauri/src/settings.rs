@@ -88,6 +88,7 @@ pub struct EditorSettings {
     pub tab_size: u8,
     pub word_wrap: bool,
     pub auto_rename_tag: bool,
+    pub format_on_save: bool,
 }
 
 impl Default for EditorSettings {
@@ -99,6 +100,7 @@ impl Default for EditorSettings {
             tab_size: 2,
             word_wrap: false,
             auto_rename_tag: false,
+            format_on_save: false,
         }
     }
 }
@@ -155,6 +157,7 @@ pub struct EditorSettingsInput {
     pub tab_size: i64,
     pub word_wrap: bool,
     pub auto_rename_tag: bool,
+    pub format_on_save: bool,
 }
 
 impl Default for EditorSettingsInput {
@@ -167,6 +170,7 @@ impl Default for EditorSettingsInput {
             tab_size: i64::from(defaults.tab_size),
             word_wrap: defaults.word_wrap,
             auto_rename_tag: defaults.auto_rename_tag,
+            format_on_save: defaults.format_on_save,
         }
     }
 }
@@ -261,6 +265,7 @@ fn normalized_disk_settings(input: SettingsInput) -> AppSettings {
             tab_size: normalize_tab_size(input.editor.tab_size),
             word_wrap: input.editor.word_wrap,
             auto_rename_tag: input.editor.auto_rename_tag,
+            format_on_save: input.editor.format_on_save,
         },
         terminal: TerminalSettings {
             font_size: normalize_font_size(input.terminal.font_size)
@@ -309,6 +314,7 @@ fn validated_settings(input: SettingsInput) -> Result<AppSettings, CommandError>
             tab_size: normalize_tab_size(input.editor.tab_size),
             word_wrap: input.editor.word_wrap,
             auto_rename_tag: input.editor.auto_rename_tag,
+            format_on_save: input.editor.format_on_save,
         },
         terminal: TerminalSettings {
             font_size: terminal_font_size,

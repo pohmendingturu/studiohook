@@ -28,6 +28,7 @@ export interface AppSettings {
     tabSize: number;
     wordWrap: boolean;
     autoRenameTag: boolean;
+    formatOnSave: boolean;
   };
   terminal: {
     fontSize: number;
@@ -47,6 +48,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     tabSize: 2,
     wordWrap: false,
     autoRenameTag: false,
+    formatOnSave: false,
   },
   terminal: {
     fontSize: 13.5,
@@ -283,6 +285,7 @@ function normalizedPreviewSettings(settings: AppSettings): AppSettings {
         : defaults.editor.tabSize,
       wordWrap: settings.editor.wordWrap,
       autoRenameTag: settings.editor.autoRenameTag === true,
+      formatOnSave: settings.editor.formatOnSave === true,
     },
     terminal: {
       fontSize: Number.isFinite(settings.terminal.fontSize)
@@ -320,6 +323,17 @@ export async function saveSettings(settings: AppSettings): Promise<AppSettings> 
     return normalizedPreviewSettings(settings);
   }
   return invoke<AppSettings>('save_settings', { settings });
+}
+
+export interface FormatDocumentResult {
+  formatted: boolean;
+  content: string;
+  message: string | null;
+}
+
+export async function formatDocument(filePath: string, content: string): Promise<FormatDocumentResult> {
+  if (!isTauriRuntime()) return { formatted: false, content, message: 'Formatter hanya tersedia di aplikasi desktop.' };
+  return invoke<FormatDocumentResult>('format_document', { filePath, content });
 }
 
 export async function getRuntimeEnvironment(): Promise<RuntimeEnvironment> {
