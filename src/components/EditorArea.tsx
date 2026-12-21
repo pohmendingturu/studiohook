@@ -55,12 +55,14 @@ import {
   lspCompletion,
   lspDefinition,
   LspDiagnosticItem,
+  LspLocation,
   lspHover,
   TextEditDelta,
   WorkspaceSession,
   WorkspaceSessionTab,
 } from '../lib/ipc';
 import { GruvboxFileIcon } from './GruvboxFileIcon';
+import { ExternalDiffModal } from './ExternalDiffModal';
 import { SaveMode } from './SideBar';
 import { ThemePreference } from './TitleBar';
 
@@ -110,6 +112,12 @@ interface EditorAreaProps {
   editorSettings: AppSettings['editor'];
   saveMode: SaveMode;
   conflict: EditorFileConflict | null;
+  externalDiff: {
+    path: string;
+    localContent: string;
+    diskContent: string | null;
+    error: string | null;
+  } | null;
   diagnostics: LspDiagnosticItem[];
   symbols: DocumentSymbolNode[];
   jumpTarget: EditorJumpTarget | null;
@@ -142,8 +150,12 @@ interface EditorAreaProps {
   ) => void;
   onSaveTab: (path: string, content: string) => void;
   onResolveConflict: (path: string, action: EditorConflictAction) => void;
+  onOpenExternalDiff: (path: string) => void;
+  onCloseExternalDiff: () => void;
+  onSaveConflictCopy: (path: string) => void;
   onCursorChange: (line: number, column: number) => void;
   onJumpToLocation: (filePath: string, line: number, column: number) => void;
+  onShowDefinitionLocations: (locations: LspLocation[]) => void;
   onOpenWorkspace: () => void;
 }
 
@@ -626,6 +638,7 @@ function EditorPane({
   editorSettings,
   saveMode,
   conflict,
+  externalDiff,
   diagnostics,
   symbols,
   jumpTarget,
@@ -643,8 +656,10 @@ function EditorPane({
   onDocumentChange,
   onSaveTab,
   onResolveConflict,
+  onOpenExternalDiff,
   onCursorChange,
   onJumpToLocation,
+  onShowDefinitionLocations,
   onOpenWorkspace,
 }: EditorAreaProps) {
   const [currentLine, setCurrentLine] = useState(1);
@@ -653,6 +668,7 @@ function EditorPane({
 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const lastExternalDiffPathRef = useRef<string | null>(null);
   const languageCompartmentRef = useRef(new Compartment());
   const themeCompartmentRef = useRef(new Compartment());
   const editorSettingsCompartmentRef = useRef(new Compartment());
@@ -680,6 +696,7 @@ function EditorPane({
     onSaveTab,
     onCursorChange,
     onJumpToLocation,
+    onShowDefinitionLocations,
     onSessionPositionsChange,
   });
 
@@ -689,12 +706,22 @@ function EditorPane({
     onSaveTab,
     onCursorChange,
     onJumpToLocation,
+    onShowDefinitionLocations,
     onSessionPositionsChange,
   };
   activePathRef.current = activeTabPath;
   tabsRef.current = tabs;
 
   const activeTab = tabs.find((tab) => tab.path === activeTabPath) ?? null;
+
+  useEffect(() => {
+    if (externalDiff?.path === activeTabPath) {
+      lastExternalDiffPathRef.current = externalDiff.path;
+    } else if (!externalDiff && lastExternalDiffPathRef.current === activeTabPath) {
+      lastExternalDiffPathRef.current = null;
+      viewRef.current?.focus();
+    }
+  }, [activeTabPath, externalDiff]);
 
   useLayoutEffect(() => {
     if (
@@ -921,8 +948,9 @@ function EditorPane({
         void lspDefinition(path, line, column)
           .then((locations) => {
             if (activePathRef.current !== path) return;
-            const first = locations[0];
-            if (first) {
+            if (locations.length > 1) callbacksRef.current.onShowDefinitionLocations(locations);
+            else if (locations[0]) {
+              const first = locations[0];
               callbacksRef.current.onJumpToLocation(
                 first.filePath,
                 first.startLine,
@@ -1492,8 +1520,9 @@ function EditorPane({
 
         void lspDefinition(activeTabPath, line, column)
           .then((locations) => {
-            const first = locations[0];
-            if (first) {
+            if (locations.length > 1) callbacksRef.current.onShowDefinitionLocations(locations);
+            else if (locations[0]) {
+              const first = locations[0];
               callbacksRef.current.onJumpToLocation(
                 first.filePath,
                 first.startLine,
@@ -1527,8 +1556,9 @@ function EditorPane({
 
     void lspDefinition(path, line, column)
       .then((locations) => {
-        const first = locations[0];
-        if (first) {
+        if (locations.length > 1) callbacksRef.current.onShowDefinitionLocations(locations);
+        else if (locations[0]) {
+          const first = locations[0];
           callbacksRef.current.onJumpToLocation(
             first.filePath,
             first.startLine,
@@ -1782,7 +1812,7 @@ function EditorPane({
             </strong>
             <span>
               {conflict.kind === 'modified'
-                ? 'Perubahan lokal tetap aman sampai Anda memilih tindakan.'
+                ? 'Perubahan lokal belum disimpan dan tetap aman sampai Anda memilih tindakan.'
                 : conflict.kind === 'deleted'
                   ? 'Tab dan teks lokal tetap terbuka.'
                   : `Lokasi baru: ${conflict.toPath}`}
@@ -1791,6 +1821,13 @@ function EditorPane({
           <div className="editor-conflict-actions">
             {conflict.kind === 'modified' ? (
               <>
+                <button
+                  type="button"
+                  className="editor-conflict-btn"
+                  onClick={() => onOpenExternalDiff(activeTab.path)}
+                >
+                  Bandingkan Lokal dan Disk
+                </button>
                 <button
                   type="button"
                   className="editor-conflict-btn is-primary"
@@ -1803,7 +1840,7 @@ function EditorPane({
                   className="editor-conflict-btn"
                   onClick={() => onResolveConflict(activeTab.path, 'keep-local')}
                 >
-                  Pertahankan Lokal
+                  Pertahankan Lokal (belum disimpan)
                 </button>
               </>
             ) : conflict.kind === 'deleted' ? (
@@ -1837,7 +1874,7 @@ function EditorPane({
                   className="editor-conflict-btn"
                   onClick={() => onResolveConflict(activeTab.path, 'keep-local')}
                 >
-                  Pertahankan Lokal
+                  Pertahankan Lokal (belum disimpan)
                 </button>
               </>
             )}
@@ -2109,7 +2146,8 @@ export function EditorArea(props: EditorAreaProps) {
       }} />
     </div>
   );
-  return <main className={`editor-area${props.splitOrientation ? ` is-split split-${props.splitOrientation}` : ''}`}>
+  return <>
+  <main className={`editor-area${props.splitOrientation ? ` is-split split-${props.splitOrientation}` : ''}`}>
     <div className="split-toolbar" ref={splitMenuRef}>
       <button type="button" className="split-menu-trigger" aria-label="Pengaturan Split Editor" aria-haspopup="menu" aria-expanded={splitMenuOpen} onClick={() => setSplitMenuOpen((open) => !open)}><Columns2 size={15} /></button>
       {splitMenuOpen ? <div className="split-menu" role="menu">
@@ -2120,5 +2158,27 @@ export function EditorArea(props: EditorAreaProps) {
     </div>
     {pane('primary', props.activeTabPath)}
     {props.splitOrientation ? (props.secondaryTabPath ? pane('secondary', props.secondaryTabPath) : <div className="split-pane split-empty" onFocusCapture={() => props.onSetActivePaneId('secondary')}><span>Pilih tab untuk membuka di pane ini.</span>{props.tabs.filter((tab) => tab.path !== props.activeTabPath).map((tab) => <button type="button" key={tab.path} onClick={() => props.onSetSecondaryTabPath(tab.path)}>{tab.name}</button>)}</div>) : null}
-  </main>;
+  </main>
+  {props.externalDiff ? (
+    <ExternalDiffModal
+      fileName={props.externalDiff.path.split('/').pop() ?? props.externalDiff.path}
+      localContent={props.externalDiff.localContent}
+      diskContent={props.externalDiff.diskContent}
+      error={props.externalDiff.error}
+      onClose={props.onCloseExternalDiff}
+      onReload={() => {
+        props.onResolveConflict(props.externalDiff!.path, 'reload');
+        props.onCloseExternalDiff();
+      }}
+      onOverwrite={() => {
+        props.onResolveConflict(props.externalDiff!.path, 'restore');
+        props.onCloseExternalDiff();
+      }}
+      onSaveCopy={() => {
+        props.onSaveConflictCopy(props.externalDiff!.path);
+        props.onCloseExternalDiff();
+      }}
+    />
+  ) : null}
+  </>;
 }

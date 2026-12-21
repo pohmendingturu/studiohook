@@ -271,6 +271,12 @@ export function App() {
   const [conflictsByPath, setConflictsByPath] = useState<
     Record<string, EditorFileConflict>
   >({});
+  const [externalDiff, setExternalDiff] = useState<{
+    path: string;
+    localContent: string;
+    diskContent: string | null;
+    error: string | null;
+  } | null>(null);
   const [cursorPosition, setCursorPosition] = useState({ line: 1, column: 1 });
   const [jumpTarget, setJumpTarget] = useState<EditorJumpTarget | null>(null);
   const [editorActionRequest, setEditorActionRequest] =
@@ -2176,6 +2182,35 @@ export function App() {
     ],
   );
 
+  const handleOpenExternalDiff = useCallback(async (path: string) => {
+    const workspacePath = workspacePathRef.current;
+    const tab = openTabsRef.current.find((item) => item.path === path);
+    if (!workspacePath || !tab || !conflictsRef.current.has(path)) return;
+    const documentEpoch = documentEpochsRef.current.get(path) ?? 0;
+    const localContent = latestContentsRef.current.get(path) ?? tab.content;
+    setExternalDiff({ path, localContent, diskContent: null, error: null });
+    try {
+      const doc = await readFileContent(path);
+      if (
+        workspacePathRef.current !== workspacePath ||
+        documentEpochsRef.current.get(path) !== documentEpoch ||
+        !conflictsRef.current.has(path)
+      ) return;
+      setExternalDiff({ path, localContent, diskContent: doc.content, error: null });
+    } catch {
+      if (
+        workspacePathRef.current !== workspacePath ||
+        documentEpochsRef.current.get(path) !== documentEpoch
+      ) return;
+      setExternalDiff({
+        path,
+        localContent,
+        diskContent: null,
+        error: 'Tidak dapat membaca versi di disk. Berkas mungkin dihapus atau aksesnya ditolak. Konflik tetap terbuka; pilih tindakan lain atau coba lagi.',
+      });
+    }
+  }, []);
+
   const handleWorkspaceFsPayload = useCallback(
     async (payload: WorkspaceFsChangePayload) => {
       const workspacePath = workspace?.path;
@@ -3110,6 +3145,7 @@ export function App() {
             editorSettings={settings.editor}
             saveMode={saveMode}
             conflict={activeTabPath ? conflictsByPath[activeTabPath] ?? null : null}
+            externalDiff={externalDiff}
             diagnostics={activeDiagnostics}
             symbols={activeSymbols}
             jumpTarget={jumpTarget}
@@ -3131,6 +3167,12 @@ export function App() {
             onResolveConflict={(path, action) =>
               void handleResolveConflict(path, action)
             }
+            onOpenExternalDiff={(path) => void handleOpenExternalDiff(path)}
+            onCloseExternalDiff={() => setExternalDiff(null)}
+            onSaveConflictCopy={(path) => {
+              setActiveTabPath(path);
+              void handleSaveAs();
+            }}
             onCursorChange={(line, column) => setCursorPosition({ line, column })}
             onJumpToLocation={(filePath, line, column) =>
               void handleJumpToLocation(filePath, line, column)
