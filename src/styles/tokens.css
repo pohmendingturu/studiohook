@@ -675,6 +675,17 @@ textarea:focus-visible {
   padding: 0 1px;
 }
 
+/* In-file CodeMirror search panel */
+.cm-host .cm-search { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 6px 30px 6px 8px; color: var(--gb-fg); background: var(--surface-chrome); border-bottom: 1px solid var(--border-color); font-size: 13px; }
+.cm-host .cm-search input[type="text"], .cm-host .cm-search input:not([type]) { min-width: 120px; min-height: 27px; padding: 3px 6px; color: var(--gb-fg-bright); background: var(--surface-editor); border: 1px solid var(--border-color); font-size: 13px; }
+.cm-host .cm-search button { min-height: 27px; padding: 3px 7px; color: var(--gb-fg); background: var(--surface-sidebar); border: 1px solid var(--border-color); font-size: 13px; }
+.cm-host .cm-search label { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; color: var(--gb-fg-muted); font-size: 13px; }
+.cm-host .cm-search [name="close"] { color: var(--gb-fg-muted); font-size: 16px; }
+.cm-host .cm-search button:hover, .cm-host .cm-search button:focus-visible { color: var(--gb-fg-bright); background: var(--surface-hover); }
+.cm-host .cm-search-count { color: var(--gb-fg-muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.cm-host .cm-search input:focus-visible { outline: 1px solid var(--rh-orange); outline-offset: 1px; }
+@media (prefers-reduced-motion: reduce) { .cm-host .cm-search, .cm-host .cm-search button { transition: none; } }
+
 /* Source Control (Git) Panel */
 .git-branch-bar {
   position: relative;

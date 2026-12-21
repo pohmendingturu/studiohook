@@ -43,9 +43,11 @@ import {
   showTooltip,
   Tooltip,
   ViewUpdate,
+  ViewPlugin,
 } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
 import { basicSetup } from 'codemirror';
+import { closeSearchPanel, findNext, findPrevious, getSearchQuery, openSearchPanel, replaceAll, replaceNext, searchKeymap } from '@codemirror/search';
 import { Braces, ChevronRight, Columns2, FolderOpen, Save, X } from 'lucide-react';
 import {
   AppSettings,
@@ -823,6 +825,14 @@ function EditorPane({
 
     const editorShortcutKeymap = Prec.high(
       keymap.of([
+        ...searchKeymap,
+        { key: 'Mod-f', run: openSearchPanel },
+        { key: 'Mod-h', run(view) { openSearchPanel(view); view.dom.parentElement?.querySelector<HTMLInputElement>('.cm-search input[name="replace"]')?.focus(); return true; } },
+        { key: 'Enter', run: findNext, scope: 'editor search-panel' },
+        { key: 'Shift-Enter', run: findPrevious, scope: 'editor search-panel' },
+        { key: 'Escape', run: closeSearchPanel, scope: 'editor search-panel' },
+        { key: 'Mod-Alt-Enter', run: replaceAll, scope: 'editor search-panel' },
+        { key: 'Mod-Enter', run: replaceNext, scope: 'editor search-panel' },
         {
           key: 'Tab',
           run(view) {
@@ -929,6 +939,31 @@ function EditorPane({
     });
 
     return [
+      ViewPlugin.fromClass(class {
+        update(update: ViewUpdate) {
+          const panel = update.view.dom.parentElement?.querySelector<HTMLElement>('.cm-search');
+          if (!panel) return;
+          let counter = panel.querySelector<HTMLElement>('.cm-search-count');
+          if (!counter) {
+            counter = document.createElement('span');
+            counter.className = 'cm-search-count';
+            counter.setAttribute('aria-live', 'polite');
+            panel.append(counter);
+          }
+          try {
+            const query = getSearchQuery(update.state);
+            if (!query.search) { counter.textContent = '0 hasil'; return; }
+            if (!query.valid) { counter.textContent = 'Regex tidak valid'; return; }
+            let count = 0;
+            const cursor = query.getCursor(update.state);
+            let match = cursor.next();
+            while (!match.done && count < 100_000) { count += 1; match = cursor.next(); }
+            counter.textContent = `${count}${count === 100_000 ? '+' : ''} hasil`;
+          } catch {
+            counter.textContent = 'Pola pencarian tidak valid';
+          }
+        }
+      }),
       editorShortcutKeymap,
       lspHoverTooltipField,
       autocompletion({
