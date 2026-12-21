@@ -278,6 +278,20 @@ export function SettingsModal({
               />
               <span>Bungkus baris</span>
             </label>
+            <label className="settings-modal-check">
+              <input
+                type="checkbox"
+                checked={draft.editor.autoRenameTag}
+                onChange={(event) => {
+                  const autoRenameTag = event.currentTarget.checked;
+                  setDraft((current) => ({
+                    ...current,
+                    editor: { ...current.editor, autoRenameTag },
+                  }));
+                }}
+              />
+              <span>Auto Rename Tag (HTML, JSX, XML)</span>
+            </label>
           </section>
 
           <section className="settings-modal-section">

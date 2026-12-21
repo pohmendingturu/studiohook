@@ -87,6 +87,7 @@ pub struct EditorSettings {
     pub ligatures: bool,
     pub tab_size: u8,
     pub word_wrap: bool,
+    pub auto_rename_tag: bool,
 }
 
 impl Default for EditorSettings {
@@ -97,6 +98,7 @@ impl Default for EditorSettings {
             ligatures: false,
             tab_size: 2,
             word_wrap: false,
+            auto_rename_tag: false,
         }
     }
 }
@@ -152,6 +154,7 @@ pub struct EditorSettingsInput {
     pub ligatures: bool,
     pub tab_size: i64,
     pub word_wrap: bool,
+    pub auto_rename_tag: bool,
 }
 
 impl Default for EditorSettingsInput {
@@ -163,6 +166,7 @@ impl Default for EditorSettingsInput {
             ligatures: defaults.ligatures,
             tab_size: i64::from(defaults.tab_size),
             word_wrap: defaults.word_wrap,
+            auto_rename_tag: defaults.auto_rename_tag,
         }
     }
 }
@@ -256,6 +260,7 @@ fn normalized_disk_settings(input: SettingsInput) -> AppSettings {
             ligatures: input.editor.ligatures,
             tab_size: normalize_tab_size(input.editor.tab_size),
             word_wrap: input.editor.word_wrap,
+            auto_rename_tag: input.editor.auto_rename_tag,
         },
         terminal: TerminalSettings {
             font_size: normalize_font_size(input.terminal.font_size)
@@ -303,6 +308,7 @@ fn validated_settings(input: SettingsInput) -> Result<AppSettings, CommandError>
             ligatures: input.editor.ligatures,
             tab_size: normalize_tab_size(input.editor.tab_size),
             word_wrap: input.editor.word_wrap,
+            auto_rename_tag: input.editor.auto_rename_tag,
         },
         terminal: TerminalSettings {
             font_size: terminal_font_size,
@@ -461,6 +467,7 @@ mod tests {
         assert_eq!(settings.editor.font_size, 22.0);
         assert_eq!(settings.editor.font_family, DEFAULT_FONT_FAMILY);
         assert_eq!(settings.editor.tab_size, 2);
+        assert!(!settings.editor.auto_rename_tag);
         assert_eq!(settings.terminal, TerminalSettings::default());
         assert_eq!(settings.workspace, WorkspaceSettings::default());
     }
@@ -568,6 +575,7 @@ mod tests {
         input.editor.tab_size = 4;
         input.editor.ligatures = true;
         input.editor.word_wrap = true;
+        input.editor.auto_rename_tag = true;
         input.terminal.font_size = 16.0;
         input.terminal.shell = "bash".to_string();
         input.workspace.restore_last_project = true;

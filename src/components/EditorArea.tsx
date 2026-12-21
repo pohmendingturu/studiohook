@@ -19,6 +19,7 @@ import {
   HighlightStyle,
   indentUnit,
   LanguageDescription,
+  StreamLanguage,
   syntaxHighlighting,
   unfoldAll,
 } from '@codemirror/language';
@@ -246,6 +247,259 @@ function isHtmlFilePath(filePath: string): boolean {
   );
 }
 
+function isEnvFileName(fileName: string): boolean {
+  const name = fileName.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+  return name === '.env' || name.startsWith('.env.');
+}
+
+const envLanguage = StreamLanguage.define({
+  token(stream) {
+    if (stream.eatSpace()) return null;
+    if (stream.match(/^export\b(?=\s)/)) return 'keyword';
+    if (stream.match(/^[A-Za-z_][A-Za-z0-9_.-]*(?=\s*=)/)) return 'propertyName';
+    if (stream.match(/^=/)) return 'operator';
+    if (stream.match(/^\$\{[^}\r\n]+\}|^\$[A-Za-z_][A-Za-z0-9_]*/)) {
+      return 'variableName';
+    }
+    if (stream.match(/^#[^\r\n]*/)) return 'comment';
+    const first = stream.peek();
+    if (first === '"' || first === "'" || first === '`') {
+      const quote = stream.next();
+      let escaped = false;
+      while (!stream.eol()) {
+        const character = stream.next();
+        if (escaped) escaped = false;
+        else if (character === '\\') escaped = true;
+        else if (character === quote) break;
+      }
+      return 'string';
+    }
+    if (stream.match(/^(?:true|false)\b/)) return 'bool';
+    if (stream.match(/^-?\d+(?:\.\d+)?\b/)) return 'number';
+    stream.next();
+    return null;
+  },
+});
+
+interface MarkupTagToken {
+  from: number;
+  to: number;
+  name: string;
+  closing: boolean;
+  selfClosing: boolean;
+}
+
+const voidHtmlTags = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
+  'param', 'source', 'track', 'wbr',
+]);
+
+function isMarkupFileName(fileName: string): boolean {
+  const name = fileName.toLowerCase();
+  return /\.(?:html?|xhtml|xml|svg|jsx|tsx)$/.test(name);
+}
+
+function scanMarkupTags(text: string, isHtml: boolean): MarkupTagToken[] {
+  const tokens: MarkupTagToken[] = [];
+  let index = 0;
+  while (index < text.length) {
+    if (text.startsWith('<!--', index)) {
+      const end = text.indexOf('-->', index + 4);
+      index = end < 0 ? text.length : end + 3;
+      continue;
+    }
+    if (text.startsWith('<![CDATA[', index)) {
+      const end = text.indexOf(']]>', index + 9);
+      index = end < 0 ? text.length : end + 3;
+      continue;
+    }
+    if (text.startsWith('<?', index) || text.startsWith('<!', index)) {
+      const end = text.indexOf('>', index + 2);
+      index = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    if (!isHtml && text.startsWith('/*', index)) {
+      const end = text.indexOf('*/', index + 2);
+      index = end < 0 ? text.length : end + 2;
+      continue;
+    }
+    if (!isHtml && text.startsWith('//', index)) {
+      const end = text.indexOf('\n', index + 2);
+      index = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    const current = text[index];
+    if (!isHtml && (current === '"' || current === "'" || current === '`')) {
+      const quote = current;
+      index += 1;
+      let escaped = false;
+      while (index < text.length) {
+        const character = text[index++];
+        if (escaped) escaped = false;
+        else if (character === '\\') escaped = true;
+        else if (character === quote) break;
+      }
+      continue;
+    }
+    if (current !== '<') {
+      index += 1;
+      continue;
+    }
+
+    let cursor = index + 1;
+    const closing = text[cursor] === '/';
+    if (closing) cursor += 1;
+    const nameFrom = cursor;
+    if (!/[A-Za-z_$]/.test(text[cursor] ?? '')) {
+      index += 1;
+      continue;
+    }
+    cursor += 1;
+    while (/[A-Za-z0-9_$:.-]/.test(text[cursor] ?? '')) cursor += 1;
+    const nameTo = cursor;
+    const name = text.slice(nameFrom, nameTo);
+
+    let quote: string | null = null;
+    let braceDepth = 0;
+    while (cursor < text.length) {
+      const character = text[cursor];
+      if (quote) {
+        if (character === '\\') cursor += 2;
+        else {
+          if (character === quote) quote = null;
+          cursor += 1;
+        }
+        continue;
+      }
+      if (character === '"' || character === "'") {
+        quote = character;
+        cursor += 1;
+      } else if (!isHtml && character === '{') {
+        braceDepth += 1;
+        cursor += 1;
+      } else if (!isHtml && character === '}' && braceDepth > 0) {
+        braceDepth -= 1;
+        cursor += 1;
+      } else if (character === '>' && braceDepth === 0) {
+        break;
+      } else {
+        cursor += 1;
+      }
+    }
+    if (cursor >= text.length) {
+      index += 1;
+      continue;
+    }
+    let beforeEnd = cursor - 1;
+    while (beforeEnd > nameTo && /\s/.test(text[beforeEnd])) beforeEnd -= 1;
+    tokens.push({
+      from: nameFrom,
+      to: nameTo,
+      name,
+      closing,
+      selfClosing: !closing && text[beforeEnd] === '/',
+    });
+    index = cursor + 1;
+    if (isHtml && !closing && (name.toLowerCase() === 'script' || name.toLowerCase() === 'style')) {
+      const lowerText = text.toLowerCase();
+      const closingStart = lowerText.indexOf(`</${name.toLowerCase()}`, index);
+      if (closingStart >= 0) index = closingStart;
+      else index = text.length;
+    }
+  }
+  return tokens;
+}
+
+function findMarkupTagPair(tokens: MarkupTagToken[], isHtml: boolean): Map<number, number> {
+  const pairs = new Map<number, number>();
+  const stack: number[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (!token.closing) {
+      if (!token.selfClosing && !(isHtml && voidHtmlTags.has(token.name.toLowerCase()))) {
+        stack.push(index);
+      }
+      continue;
+    }
+    const openingIndex = stack[stack.length - 1];
+    if (openingIndex === undefined || tokens[openingIndex].name !== token.name) {
+      stack.length = 0;
+      continue;
+    }
+    stack.pop();
+    pairs.set(openingIndex, index);
+    pairs.set(index, openingIndex);
+  }
+  return pairs;
+}
+
+function autoRenameTagExtension(fileName: string): Extension {
+  if (!isMarkupFileName(fileName)) return [];
+  const isHtml = /\.(?:html?|xhtml|xml|svg)$/.test(fileName.toLowerCase());
+  return ViewPlugin.fromClass(class {
+    private applyingRename = false;
+
+    constructor(private view: EditorView) {}
+
+    update(update: ViewUpdate) {
+      if (!update.docChanged || this.applyingRename) return;
+      const docChanges: Array<{ from: number; to: number; newFrom: number; newTo: number }> = [];
+      update.changes.iterChanges((from, to, newFrom, newTo) => {
+        docChanges.push({ from, to, newFrom, newTo });
+      });
+      if (docChanges.length !== 1) return;
+      const change = docChanges[0];
+      const oldText = update.startState.doc.toString();
+      const oldTags = scanMarkupTags(oldText, isHtml);
+      const editedIndex = oldTags.findIndex((tag) => {
+        if (change.from < tag.from || change.to > tag.to) return false;
+        return change.from === change.to
+          ? change.from >= tag.from && change.from <= tag.to
+          : change.from < tag.to && change.to > tag.from;
+      });
+      if (editedIndex < 0) return;
+      const edited = oldTags[editedIndex];
+      const pairs = findMarkupTagPair(oldTags, isHtml);
+      const pairedIndex = pairs.get(editedIndex);
+      if (pairedIndex === undefined) return;
+      const paired = oldTags[pairedIndex];
+      if (paired.name !== edited.name) return;
+
+      const newText = update.state.doc.toString();
+      const newTags = scanMarkupTags(newText, isHtml);
+      const newFrom = update.changes.mapPos(edited.from, -1);
+      const newTo = update.changes.mapPos(edited.to, 1);
+      const renamed = newTags.find((tag) => tag.from === newFrom && tag.to === newTo);
+      if (!renamed || !/^[A-Za-z_$][A-Za-z0-9_$:.-]*$/.test(renamed.name)) return;
+      if (renamed.name === edited.name) return;
+
+      const pairedFrom = update.changes.mapPos(paired.from, -1);
+      const pairedTo = update.changes.mapPos(paired.to, 1);
+      if (update.state.doc.sliceString(pairedFrom, pairedTo) !== paired.name) return;
+      const expectedState = update.state;
+      queueMicrotask(() => {
+        if (!this.alive || this.view.state !== expectedState) return;
+        if (this.view.state.doc.sliceString(pairedFrom, pairedTo) !== paired.name) return;
+        this.applyingRename = true;
+        try {
+          this.view.dispatch({
+            changes: { from: pairedFrom, to: pairedTo, insert: renamed.name },
+            userEvent: 'input.rename-tag',
+          });
+        } finally {
+          this.applyingRename = false;
+        }
+      });
+    }
+
+    destroy() {
+      this.alive = false;
+    }
+
+    private alive = true;
+  });
+}
+
 function isInsideNonHtmlBlock(docTextBefore: string): boolean {
   const lower = docTextBefore.toLowerCase();
 
@@ -470,6 +724,7 @@ const gruvboxHighlightStyle = HighlightStyle.define([
 
 function getStaticLanguageExtension(fileName: string): Extension | null {
   const lower = fileName.toLowerCase();
+  if (isEnvFileName(fileName)) return envLanguage;
   if (lower.endsWith('.tsx')) return javascript({ typescript: true, jsx: true });
   if (lower.endsWith('.ts') || lower.endsWith('.mts') || lower.endsWith('.cts')) {
     return javascript({ typescript: true, jsx: false });
@@ -569,7 +824,10 @@ function getThemeExtension(theme: ThemePreference): Extension {
   ];
 }
 
-function getEditorSettingsExtension(settings: AppSettings['editor']): Extension {
+function getEditorSettingsExtension(
+  settings: AppSettings['editor'],
+  fileName: string,
+): Extension {
   const fontFamily = `'${settings.fontFamily}', 'Fira Code', 'Source Code Pro', monospace`;
   const ligatureValue = settings.ligatures ? 'normal' : 'none';
   const featureSettings = settings.ligatures
@@ -580,6 +838,7 @@ function getEditorSettingsExtension(settings: AppSettings['editor']): Extension 
     EditorState.tabSize.of(settings.tabSize),
     indentUnit.of(' '.repeat(settings.tabSize)),
     settings.wordWrap ? EditorView.lineWrapping : [],
+    settings.autoRenameTag ? autoRenameTagExtension(fileName) : [],
     EditorView.theme({
       '&': {
         fontFamily,
@@ -1176,7 +1435,7 @@ function EditorPane({
           languageCompartment.of([]),
           themeCompartment.of(getThemeExtension(themePreference)),
           editorSettingsCompartment.of(
-            getEditorSettingsExtension(editorSettings),
+            getEditorSettingsExtension(editorSettings, ''),
           ),
           buildUpdateListener(),
         ],
@@ -1225,7 +1484,7 @@ function EditorPane({
             languageCompartmentRef.current.of(extension),
             themeCompartmentRef.current.of(getThemeExtension(themePreference)),
             editorSettingsCompartmentRef.current.of(
-              getEditorSettingsExtension(editorSettings),
+              getEditorSettingsExtension(editorSettings, tab.name),
             ),
             buildUpdateListener(),
           ],
@@ -1292,7 +1551,7 @@ function EditorPane({
           languageCompartment.of(initialLanguageExt),
           themeCompartment.of(getThemeExtension(themePreference)),
           editorSettingsCompartment.of(
-            getEditorSettingsExtension(editorSettings),
+            getEditorSettingsExtension(editorSettings, targetName),
           ),
           buildUpdateListener(),
         ],
@@ -1307,7 +1566,7 @@ function EditorPane({
         languageCompartment.reconfigure(initialLanguageExt),
         themeCompartment.reconfigure(getThemeExtension(themePreference)),
         editorSettingsCompartment.reconfigure(
-          getEditorSettingsExtension(editorSettings),
+          getEditorSettingsExtension(editorSettings, targetName),
         ),
       ],
     });
@@ -1526,7 +1785,7 @@ function EditorPane({
     if (!view || !activeTab) return;
     view.dispatch({
       effects: editorSettingsCompartmentRef.current.reconfigure(
-        getEditorSettingsExtension(editorSettings),
+        getEditorSettingsExtension(editorSettings, activeTab.name),
       ),
     });
   }, [editorSettings, activeTab]);

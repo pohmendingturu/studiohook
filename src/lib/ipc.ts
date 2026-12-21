@@ -27,6 +27,7 @@ export interface AppSettings {
     ligatures: boolean;
     tabSize: number;
     wordWrap: boolean;
+    autoRenameTag: boolean;
   };
   terminal: {
     fontSize: number;
@@ -45,6 +46,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     ligatures: false,
     tabSize: 2,
     wordWrap: false,
+    autoRenameTag: false,
   },
   terminal: {
     fontSize: 13.5,
@@ -280,6 +282,7 @@ function normalizedPreviewSettings(settings: AppSettings): AppSettings {
         ? Math.min(8, Math.max(1, settings.editor.tabSize))
         : defaults.editor.tabSize,
       wordWrap: settings.editor.wordWrap,
+      autoRenameTag: settings.editor.autoRenameTag === true,
     },
     terminal: {
       fontSize: Number.isFinite(settings.terminal.fontSize)
