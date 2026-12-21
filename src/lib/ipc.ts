@@ -126,6 +126,15 @@ export interface DocumentSymbolNode {
   children: DocumentSymbolNode[];
 }
 
+export interface WorkspaceSymbolResult {
+  name: string;
+  kind: string;
+  filePath: string;
+  line: number;
+  column: number;
+  detail?: string;
+}
+
 export interface LspStartStatus {
   available: boolean;
   serverName: string;
@@ -707,6 +716,11 @@ export async function parseDocumentOutline(
     content,
     edits,
   });
+}
+
+export async function searchWorkspaceSymbols(query: string, limit?: number): Promise<WorkspaceSymbolResult[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<WorkspaceSymbolResult[]>('search_workspace_symbols', { query, limit: limit ?? null });
 }
 
 export async function closeDocumentOutline(filePath: string): Promise<void> {

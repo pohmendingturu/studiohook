@@ -17,6 +17,7 @@ import {
 import { GitPanel } from './components/GitPanel';
 import { RecentProjectsModal } from './components/RecentProjectsModal';
 import { SearchPanel } from './components/SearchPanel';
+import { SymbolPicker, SymbolPickerItem } from './components/SymbolPicker';
 import { SettingsModal } from './components/SettingsModal';
 import {
   CreateEntryRequest,
@@ -50,6 +51,7 @@ import {
   lspDidOpen,
   lspDidSave,
   LspDiagnosticItem,
+  LspLocation,
   onLspDiagnostics,
   onWindowCloseRequested,
   onWorkspaceFsChange,
@@ -117,6 +119,13 @@ function findFirstFilePath(nodes: FileNode[]): string | null {
     }
   }
   return null;
+}
+
+function flattenSymbols(nodes: DocumentSymbolNode[], filePath: string): SymbolPickerItem[] {
+  return nodes.flatMap((node) => [
+    { name: node.name, kind: node.kind, filePath, line: node.startLine, column: node.startColumn, detail: node.detail },
+    ...flattenSymbols(node.children, filePath),
+  ]);
 }
 
 function pathExistsInTree(nodes: FileNode[], targetPath: string): boolean {
@@ -244,6 +253,8 @@ export function App() {
   const [bottomPanelTab, setBottomPanelTab] =
     useState<BottomPanelTab>('terminal');
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
+  const [symbolPickerMode, setSymbolPickerMode] = useState<'document' | 'workspace' | 'locations' | null>(null);
+  const [symbolPickerItems, setSymbolPickerItems] = useState<SymbolPickerItem[]>([]);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isRecentProjectsOpen, setIsRecentProjectsOpen] = useState(false);
   const [recentProjectFeedback, setRecentProjectFeedback] = useState<string | null>(
@@ -2363,6 +2374,18 @@ export function App() {
     [activeTabPath, handleOpenFile],
   );
 
+  const handleShowDefinitionLocations = useCallback((locations: LspLocation[]) => {
+    setSymbolPickerItems(locations.map((location) => ({
+      name: location.filePath,
+      kind: 'Definition',
+      filePath: location.filePath,
+      line: location.startLine,
+      column: location.startColumn,
+    })));
+    setSymbolPickerMode(locations.length > 1 ? 'locations' : null);
+    if (locations.length === 1) void handleJumpToLocation(locations[0].filePath, locations[0].startLine, locations[0].startColumn);
+  }, [handleJumpToLocation]);
+
   const activeDocument =
     openTabs.find((tab) => tab.path === activeTabPath) ?? null;
 
@@ -2762,6 +2785,17 @@ export function App() {
         onExecute: () => setIsRecentProjectsOpen(true),
       },
       {
+        id: 'go-to-symbol',
+        label: 'Navigasi: Go to Symbol dalam Berkas Aktif',
+        shortcut: 'Ctrl+Shift+O',
+        onExecute: () => { setSymbolPickerItems(activeTabPath ? flattenSymbols(activeSymbols, activeTabPath) : []); setSymbolPickerMode('document'); },
+      },
+      {
+        id: 'search-workspace-symbols',
+        label: 'Navigasi: Cari Symbol di Workspace',
+        onExecute: () => { setSymbolPickerItems([]); setSymbolPickerMode('workspace'); },
+      },
+      {
         id: 'new-file',
         label: 'File: Buat File Baru...',
         shortcut: 'Ctrl+N',
@@ -2935,6 +2969,7 @@ export function App() {
       },
     ],
     [
+      activeSymbols,
       activeDocument,
       activeTabPath,
       handleCloseAllTabs,
@@ -2955,6 +2990,8 @@ export function App() {
       handleTriggerEditorAction,
       refreshGitStatus,
       saveMode,
+      setSymbolPickerMode,
+      activeTabPath,
     ],
   );
 
@@ -3098,6 +3135,7 @@ export function App() {
             onJumpToLocation={(filePath, line, column) =>
               void handleJumpToLocation(filePath, line, column)
             }
+            onShowDefinitionLocations={handleShowDefinitionLocations}
             onOpenWorkspace={() => void handleOpenWorkspace()}
           />
 
@@ -3153,6 +3191,13 @@ export function App() {
         actions={paletteActions}
         onClose={() => setIsPaletteOpen(false)}
       />
+
+      {symbolPickerMode ? <SymbolPicker
+        mode={symbolPickerMode}
+        items={symbolPickerItems}
+        onSelect={(item) => { setSymbolPickerMode(null); void handleJumpToLocation(item.filePath, item.line, item.column); }}
+        onClose={() => setSymbolPickerMode(null)}
+      /> : null}
 
       {isSettingsOpen ? (
         <SettingsModal

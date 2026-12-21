@@ -28,7 +28,9 @@ use session::{load_workspace_session, save_workspace_session};
 use settings::{get_settings, save_settings};
 use std::env;
 use tauri::Manager;
-use tree_sitter_outline::{close_document_outline, parse_document_outline};
+use tree_sitter_outline::{
+    close_document_outline, parse_document_outline, search_workspace_symbols,
+};
 use workspace::{
     close_workspace, copy_entry, create_directory, create_file, delete_entry, list_directory_tree,
     open_containing_folder, open_recent_project, open_workspace_folder, pick_save_as_path,
@@ -116,6 +118,7 @@ pub fn run() {
             git_get_diff,
             git_discard_file,
             parse_document_outline,
+            search_workspace_symbols,
             close_document_outline,
             lsp_did_open,
             lsp_did_change,

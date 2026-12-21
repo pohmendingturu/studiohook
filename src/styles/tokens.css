@@ -675,6 +675,20 @@ textarea:focus-visible {
   padding: 0 1px;
 }
 
+.symbol-picker-backdrop { position: fixed; inset: 0; z-index: 1200; display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; background: rgba(0, 0, 0, .45); }
+.symbol-picker { width: min(640px, calc(100vw - 32px)); max-height: 70vh; overflow: hidden; display: flex; flex-direction: column; background: var(--surface-chrome); border: 1px solid var(--border-color); box-shadow: 0 12px 36px rgba(0, 0, 0, .38); color: var(--gb-fg); font-size: 13px; }
+.symbol-picker-input { min-height: 40px; padding: 0 12px; color: var(--gb-fg-bright); background: var(--surface-editor); border: 0; border-bottom: 1px solid var(--border-color); font-size: 14px; }
+.symbol-picker-input:focus-visible { outline: 1px solid var(--rh-orange); outline-offset: -1px; }
+.symbol-picker-results { overflow: auto; padding: 4px; }
+.symbol-picker-item { width: 100%; min-height: 34px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; padding: 5px 8px; text-align: left; color: var(--gb-fg); background: transparent; font-size: 13px; }
+.symbol-picker-item.is-active, .symbol-picker-item:hover, .symbol-picker-item:focus-visible { background: var(--surface-hover); }
+.symbol-picker-name { color: var(--gb-fg-bright); font-weight: 600; }
+.symbol-picker-kind, .symbol-picker-path { color: var(--gb-fg-muted); }
+.symbol-picker-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.symbol-picker-position { grid-column: 2; grid-row: 1 / span 2; align-self: center; color: var(--rh-orange); font-variant-numeric: tabular-nums; }
+.symbol-picker-error, .symbol-picker-empty { padding: 12px; color: var(--gb-fg-muted); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { .symbol-picker, .symbol-picker-item { transition: none; } }
+
 /* In-file CodeMirror search panel */
 .cm-host .cm-search { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 6px 30px 6px 8px; color: var(--gb-fg); background: var(--surface-chrome); border-bottom: 1px solid var(--border-color); font-size: 13px; }
 .cm-host .cm-search input[type="text"], .cm-host .cm-search input:not([type]) { min-width: 120px; min-height: 27px; padding: 3px 6px; color: var(--gb-fg-bright); background: var(--surface-editor); border: 1px solid var(--border-color); font-size: 13px; }
