@@ -2,6 +2,7 @@ interface FolderIconProps {
   folderName: string;
   isOpen?: boolean;
   size?: number;
+  emblemSize?: number;
 }
 
 interface FileIconProps {
@@ -9,57 +10,128 @@ interface FileIconProps {
   size?: number;
 }
 
-function getFolderColor(folderName: string): string {
-  const name = folderName.toLowerCase();
-  if (name === 'components') return '#fabd2f';
-  if (name === 'icons' || name === 'assets') return '#d3869b';
-  return '#b8bb26';
+type FolderMark =
+  | 'src'
+  | 'components'
+  | 'lib'
+  | 'styles'
+  | 'dist'
+  | 'node-modules'
+  | 'src-tauri'
+  | 'assets'
+  | 'public'
+  | 'none';
+
+interface FolderStyle {
+  markColor: string;
+  tabWidth: number;
+  mark: FolderMark;
+}
+
+const DEFAULT_FOLDER_STYLE: FolderStyle = {
+  markColor: 'var(--gb-fg-bright)',
+  tabWidth: 6.2,
+  mark: 'none',
+};
+
+const FOLDER_STYLES: Record<string, FolderStyle> = {
+  src: { markColor: 'var(--gb-fg-bright)', tabWidth: 6.4, mark: 'src' },
+  components: { markColor: 'var(--gb-blue)', tabWidth: 7.2, mark: 'components' },
+  lib: { markColor: 'var(--gb-yellow)', tabWidth: 5.7, mark: 'lib' },
+  styles: { markColor: 'var(--gb-fg-bright)', tabWidth: 6.8, mark: 'styles' },
+  dist: { markColor: 'var(--gb-blue)', tabWidth: 5.4, mark: 'dist' },
+  node_modules: { markColor: 'var(--gb-yellow)', tabWidth: 7.6, mark: 'node-modules' },
+  'src-tauri': { markColor: 'var(--gb-fg-bright)', tabWidth: 6.5, mark: 'src-tauri' },
+  assets: { markColor: 'var(--gb-purple)', tabWidth: 5.8, mark: 'assets' },
+  public: { markColor: 'var(--gb-orange-warm)', tabWidth: 7, mark: 'public' },
+};
+
+function getFolderStyle(folderName: string): FolderStyle {
+  return FOLDER_STYLES[folderName.toLowerCase()] ?? DEFAULT_FOLDER_STYLE;
+}
+
+function FolderMarkShape({ mark, color }: { mark: FolderMark; color: string }) {
+  const common = {
+    stroke: color,
+    strokeWidth: 1.25,
+    strokeLinecap: 'round' as const,
+    strokeLinejoin: 'round' as const,
+  };
+
+  switch (mark) {
+    case 'src':
+      return <path d="M6.2 9 5 10.2 6.2 11.4M9.8 9 11 10.2 9.8 11.4M9 8.8 7 11.6" {...common} fill="none" />;
+    case 'components':
+      return <g fill={color} stroke="var(--gb-bg-hard)" strokeWidth=".35"><circle cx="6.5" cy="9.4" r=".8" /><circle cx="9.5" cy="9.4" r=".8" /><circle cx="6.5" cy="11.5" r=".8" /><circle cx="9.5" cy="11.5" r=".8" /></g>;
+    case 'lib':
+      return <path d="M5.4 9.1c1.4-.7 2.5-.7 3.2 0 .7-.7 1.8-.7 2.2-.4v3.1c-.7-.3-1.5-.2-2.2.4-.7-.6-1.8-.7-3.2-.1V9.1Z" {...common} fill="none" />;
+    case 'styles':
+      return <g {...common}><path d="M5.2 9.1h5.6M5.2 11.4h5.6" /><circle cx="7" cy="9.1" r=".8" fill={color} stroke="var(--gb-bg-hard)" strokeWidth=".35" /><circle cx="9.4" cy="11.4" r=".8" fill={color} stroke="var(--gb-bg-hard)" strokeWidth=".35" /></g>;
+    case 'dist':
+      return <path d="M5.3 10.2h5.2M8.8 8.6l1.7 1.6-1.7 1.6" {...common} fill="none" />;
+    case 'node-modules':
+      return <g {...common} fill="none"><path d="m6.2 9 1.8-1 1.8 1v2l-1.8 1-1.8-1V9Z M6.2 9l1.8 1 1.8-1M8 10v2" /></g>;
+    case 'src-tauri':
+      return <path d="m8 8.3.7 1.1 1.3-.1-.5 1.2.8 1-1.3.1-.8 1-.7-1.1-1.3.1.5-1.2-.8-1 1.3-.1.8-1Z" {...common} fill="none" />;
+    case 'assets':
+      return <g {...common} fill="none"><circle cx="9.9" cy="9.2" r=".7" /><path d="m5.3 12 1.8-2 1.2 1 1-.8 1.4 1.8" /></g>;
+    case 'public':
+      return <g {...common} fill="none"><circle cx="8" cy="10.2" r="2.2" /><path d="M5.9 10.2h4.2M8 8c.9 1.1.9 3.3 0 4.4M8 8c-.9 1.1-.9 3.3 0 4.4" /></g>;
+    case 'none':
+      return null;
+  }
 }
 
 export function GruvboxFolderIcon({
   folderName,
   isOpen = false,
-  size = 15,
+  size = 20,
+  emblemSize = 35,
 }: FolderIconProps) {
-  const fill = getFolderColor(folderName);
-
-  if (isOpen) {
-    return (
-      <svg
-        width={size}
-        height={size}
-        viewBox="0 0 16 16"
-        fill="none"
-        aria-hidden="true"
-        style={{ flexShrink: 0 }}
-      >
-        <path
-          d="M1.5 3.5C1.5 2.95 1.95 2.5 2.5 2.5H6.2L7.6 4H13.5C14.05 4 14.5 4.45 14.5 5V6H3L1.5 12.5V3.5Z"
-          fill={fill}
-          fillOpacity="0.82"
-        />
-        <path
-          d="M2.8 6.5H14.8L13.3 13C13.2 13.3 12.9 13.5 12.6 13.5H1.7L2.8 6.5Z"
-          fill={fill}
-        />
-      </svg>
-    );
-  }
+  const style = getFolderStyle(folderName);
+  const color = '#000000';
+  const { markColor, tabWidth } = style;
 
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      aria-hidden="true"
-      style={{ flexShrink: 0 }}
-    >
-      <path
-        d="M1.5 3.5C1.5 2.95 1.95 2.5 2.5 2.5H6.3L7.7 4H13.5C14.05 4 14.5 4.45 14.5 5V12.5C14.5 13.05 14.05 13.5 13.5 13.5H2.5C1.95 13.5 1.5 13.05 1.5 12.5V3.5Z"
-        fill={fill}
-      />
-    </svg>
+    <span aria-hidden="true" style={{ position: 'relative', display: 'inline-block', width: size, height: size, flexShrink: 0, overflow: 'visible', animation: 'none', transition: 'none' }}>
+      <svg width={size} height={size} viewBox="0 0 16 16" fill="none" style={{ display: 'block', animation: 'none', transition: 'none' }}>
+      {isOpen ? (
+        <>
+          <path
+            d={`M1 3.2C1 2.55 1.5 2 2.2 2H${tabWidth}L${tabWidth + 1.4} 3.8H13.8C14.5 3.8 15 4.3 15 5V6.4H3.2L1.2 13.8H1V3.2Z`}
+            fill={color}
+            fillOpacity="0.82"
+            stroke="var(--gb-fg-bright)"
+            strokeWidth="0.65"
+          />
+          <path d="M2.8 6.4H15L13.4 13.5C13.3 13.9 13 14.1 12.6 14.1H1L2.8 6.4Z" fill={color} stroke="var(--gb-fg-bright)" strokeWidth="0.65" />
+          <path d={`M2.8 6.4H${tabWidth + 0.8}L${tabWidth + 1.5} 7.2H13.8`} fill="none" stroke="var(--gb-fg-bright)" strokeOpacity="0.7" strokeWidth="0.55" />
+        </>
+      ) : (
+        <>
+          <path
+            d={`M1 3.2C1 2.55 1.5 2 2.2 2H${tabWidth}L${tabWidth + 1.4} 3.8H13.8C14.5 3.8 15 4.3 15 5V12.8C15 13.5 14.5 14 13.8 14H2.2C1.5 14 1 13.5 1 12.8V3.2Z`}
+            fill={color}
+            stroke="var(--gb-fg-bright)"
+            strokeWidth="0.65"
+          />
+          <path d={`M2.4 3H${tabWidth - 0.3}L${tabWidth + 0.8} 4.2H13.5`} fill="none" stroke="var(--gb-fg-bright)" strokeOpacity="0.72" strokeWidth="0.65" />
+        </>
+      )}
+      </svg>
+      {style.mark !== 'none' ? (
+        <svg
+          width={emblemSize}
+          height={emblemSize}
+          viewBox="0 0 16 16"
+          fill="none"
+          aria-hidden="true"
+          style={{ position: 'absolute', left: (size - emblemSize) / 2, top: (size - emblemSize) / 2, overflow: 'visible', pointerEvents: 'none', animation: 'none', transition: 'none' }}
+        >
+          <g transform="translate(2 0.9) scale(.7)"><FolderMarkShape mark={style.mark} color={markColor} /></g>
+        </svg>
+      ) : null}
+    </span>
   );
 }
 

@@ -486,7 +486,7 @@ export function SideBar({
     return (
       <div className="tree-inline-row" style={{ paddingLeft }}>
         {inlineDraft.mode === 'create-directory' ? (
-          <GruvboxFolderIcon folderName={inlineDraft.value || 'folder'} isOpen={false} size={15} />
+          <GruvboxFolderIcon folderName={inlineDraft.value || 'folder'} isOpen={false} size={20} emblemSize={35} />
         ) : (
           <GruvboxFileIcon fileName={inlineDraft.value || 'file.txt'} size={15} />
         )}
@@ -562,7 +562,7 @@ export function SideBar({
               <span className="tree-chevron">
                 {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
               </span>
-              <GruvboxFolderIcon folderName={node.name} isOpen={isExpanded} size={15} />
+              <GruvboxFolderIcon folderName={node.name} isOpen={isExpanded} size={20} emblemSize={35} />
               <span className="tree-label">{node.name}</span>
             </button>
 
