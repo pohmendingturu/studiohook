@@ -14,6 +14,8 @@ import {
   Search,
   X,
 } from 'lucide-react';
+import studioHookLogo from '../assets/studiohook-logo.svg';
+import MetallicPaint from './MetallicPaint';
 import {
   closeWindow,
   minimizeWindow,
@@ -75,9 +77,15 @@ export function TitleBar({
     <header className="titlebar" onMouseDown={handleTitleBarMouseDown}>
       <div className="titlebar-left">
         <div className="brand-mark" data-tauri-drag-region>
-          <span className="brand-badge" aria-hidden="true">
-            S
-          </span>
+          <div style={{ width: 22, height: 22, flexShrink: 0 }} aria-hidden="true">
+            <MetallicPaint
+              imageSrc={studioHookLogo}
+              color="#fe8019"
+              scale={0.95}
+              intro={false}
+              paused={true}
+            />
+          </div>
         </div>
 
         <div className="toolbar-actions">

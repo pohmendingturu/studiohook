@@ -49,6 +49,8 @@ import { tags } from '@lezer/highlight';
 import { basicSetup } from 'codemirror';
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, openSearchPanel, replaceAll, replaceNext, searchKeymap } from '@codemirror/search';
 import { Braces, ChevronRight, Columns2, FolderOpen, Pin, Save, X } from 'lucide-react';
+import studiohookLogo from '../assets/studiohook-logo.svg';
+import MetallicPaint from './MetallicPaint';
 import {
   AppSettings,
   DocumentSymbolNode,
@@ -1645,6 +1647,9 @@ function EditorPane({
         {editorNoticeBanner}
         <div className="editor-welcome">
           <div className="rh-card welcome-card">
+            <div style={{ width: 180, height: 180, margin: '0 auto 12px' }} aria-hidden="true">
+              <MetallicPaint imageSrc={studiohookLogo} color="#fe8019" />
+            </div>
             <div className="welcome-card-title">StudioHook</div>
             <div className="card-subtitle">Gruvbox Material • Fedora Workstation</div>
             <span>
