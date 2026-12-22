@@ -11,6 +11,7 @@ import {
   DocumentSymbolNode,
   FileNode,
   WorkspaceRoot,
+  writeClipboardText,
 } from '../lib/ipc';
 import { GruvboxFileIcon, GruvboxFolderIcon } from './GruvboxFileIcon';
 
@@ -38,7 +39,7 @@ interface SideBarProps {
   focusNonce?: number;
   onOpenWorkspace: () => void;
   onRefreshTree: () => void;
-  onSelectFile: (filePath: string) => void;
+  onSelectFile: (filePath: string, focusEditor?: boolean) => void;
   onSelectSymbol: (line: number, column: number) => void;
   onCreateFile: (relativePath: string) => Promise<void>;
   onCreateDirectory: (relativePath: string) => Promise<void>;
@@ -155,18 +156,26 @@ export function SideBar({
   const [isRootExpanded, setIsRootExpanded] = useState(true);
   const [isOutlineExpanded, setIsOutlineExpanded] = useState(true);
   const [selectedPath, setSelectedPath] = useState<string | null>(activeFilePath);
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(
+    () => new Set(activeFilePath ? [activeFilePath] : []),
+  );
+  const [anchorPath, setAnchorPath] = useState<string | null>(activeFilePath);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [inlineDraft, setInlineDraft] = useState<InlineDraftState | null>(null);
   const [pendingDeleteNode, setPendingDeleteNode] = useState<FileNode | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
 
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
   const treeContainerRef = useRef<HTMLDivElement | null>(null);
+  const copyFeedbackTimerRef = useRef<number | null>(null);
   const lastCreateRequestIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (activeFilePath) {
       setSelectedPath(activeFilePath);
+      setSelectedPaths(new Set([activeFilePath]));
+      setAnchorPath(activeFilePath);
     }
   }, [activeFilePath]);
 
@@ -201,16 +210,32 @@ export function SideBar({
     const handleCloseMenu = () => setContextMenu(null);
     const handleEsc = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        event.preventDefault();
         setContextMenu(null);
       }
     };
+    const handleTreeScroll = () => setContextMenu(null);
+    const treeContainer = treeContainerRef.current;
     window.addEventListener('click', handleCloseMenu);
     window.addEventListener('keydown', handleEsc);
+    window.addEventListener('scroll', handleTreeScroll, true);
+    treeContainer?.addEventListener('scroll', handleTreeScroll, { passive: true });
     return () => {
       window.removeEventListener('click', handleCloseMenu);
       window.removeEventListener('keydown', handleEsc);
+      window.removeEventListener('scroll', handleTreeScroll, true);
+      treeContainer?.removeEventListener('scroll', handleTreeScroll);
     };
   }, [contextMenu]);
+
+  useEffect(
+    () => () => {
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+    },
+    [],
+  );
 
   const resolveTargetDirectory = (target: FileNode | null): string => {
     if (!target) {
@@ -275,18 +300,18 @@ export function SideBar({
       setFeedbackError(null);
       if (draftSnapshot.mode === 'create-file') {
         await onCreateFile(nextRelPath);
-        setSelectedPath(nextRelPath);
+        selectSinglePath(nextRelPath);
       } else if (draftSnapshot.mode === 'create-directory') {
         await onCreateDirectory(nextRelPath);
         setExpandedDirs((prev) => ({ ...prev, [nextRelPath]: true }));
-        setSelectedPath(nextRelPath);
+        selectSinglePath(nextRelPath);
       } else if (draftSnapshot.mode === 'rename' && draftSnapshot.targetNode) {
         if (nextRelPath === draftSnapshot.targetNode.path) return;
         const renamedPath = await onRenameEntry(
           draftSnapshot.targetNode.path,
           nextRelPath,
         );
-        setSelectedPath(renamedPath);
+        selectSinglePath(renamedPath);
       }
     } catch (err) {
       const msg =
@@ -299,15 +324,46 @@ export function SideBar({
 
   const copyPathToSystemClipboard = async (relPath: string, full: boolean) => {
     if (!workspace) return;
+    const relativePath = relPath.replace(/^[\\/]+/, '').replace(/[\\/]+/g, '/');
+    const workspacePath = workspace.path.replace(/[\\/]+$/, '');
     const text = full
-      ? relPath
-        ? `${workspace.path}/${relPath}`
-        : workspace.path
-      : relPath || '.';
+      ? relativePath
+        ? `${workspacePath}/${relativePath}`
+        : workspacePath
+      : relativePath || '.';
     try {
-      await navigator.clipboard.writeText(text);
+      await writeClipboardText(text);
     } catch {
-      // Abaikan jika izin clipboard ditolak lingkungan
+      setFeedbackError('Gagal menyalin path ke clipboard.');
+    }
+  };
+
+  const copySelectedPaths = async (full: boolean, fallbackPath: string) => {
+    if (!workspace) return;
+    const paths = visiblePaths.filter((path) => selectedPaths.has(path));
+    const orderedPaths = paths.length > 0 ? paths : [fallbackPath];
+    const rootPath = workspace.path.replace(/[\\/]+$/, '');
+    const copied = orderedPaths.map((path) => {
+      const relativePath = path.replace(/^[\\/]+/, '').replace(/[\\/]+/g, '/');
+      return full
+        ? relativePath ? `${rootPath}/${relativePath}` : rootPath
+        : relativePath || '.';
+    });
+
+    try {
+      await writeClipboardText(copied.join('\n'));
+      setFeedbackError(null);
+      setCopyFeedback(copied.length === 1 ? 'Path disalin.' : `${copied.length} path disalin.`);
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+      copyFeedbackTimerRef.current = window.setTimeout(() => {
+        setCopyFeedback(null);
+        copyFeedbackTimerRef.current = null;
+      }, 1800);
+    } catch {
+      setCopyFeedback(null);
+      setFeedbackError('Gagal menyalin path ke clipboard.');
     }
   };
 
@@ -322,27 +378,148 @@ export function SideBar({
     () => (isRootExpanded ? flattenVisibleNodes(fileTree, expandedDirs) : []),
     [isRootExpanded, fileTree, expandedDirs],
   );
+  const visiblePaths = useMemo(() => visibleNodes.map((node) => node.path), [visibleNodes]);
+
+  const selectAllVisiblePaths = () => {
+    const allVisible = new Set(visiblePaths);
+    setSelectedPaths(allVisible);
+    const focusedPath = selectedPath && allVisible.has(selectedPath)
+      ? selectedPath
+      : visiblePaths[0] ?? null;
+    setSelectedPath(focusedPath);
+    setAnchorPath(focusedPath);
+  };
+
+  useEffect(() => {
+    const handleExplorerSelectAll = (event: KeyboardEvent) => {
+      if (
+        !(event.ctrlKey || event.metaKey) ||
+        event.shiftKey ||
+        event.altKey ||
+        event.key.toLowerCase() !== 'a'
+      ) {
+        return;
+      }
+
+      const container = treeContainerRef.current;
+      const activeElement = document.activeElement;
+      const isEditable = (element: EventTarget | null) =>
+        element instanceof HTMLElement &&
+        Boolean(element.closest('input, textarea, [contenteditable="true"], .cm-editor, .xterm'));
+
+      if (
+        !container ||
+        !(activeElement instanceof Node) ||
+        !container.contains(activeElement) ||
+        isEditable(event.target) ||
+        isEditable(activeElement)
+      ) {
+        return;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      selectAllVisiblePaths();
+    };
+
+    window.addEventListener('keydown', handleExplorerSelectAll, true);
+    return () => window.removeEventListener('keydown', handleExplorerSelectAll, true);
+  }, [selectedPath, visiblePaths]);
+
+  const selectSinglePath = (path: string) => {
+    setSelectedPath(path);
+    setSelectedPaths(new Set([path]));
+    setAnchorPath(path);
+  };
+
+  const handleTreeItemClick = (
+    event: React.MouseEvent<HTMLButtonElement>,
+    path: string,
+    kind: FileNode['kind'],
+  ) => {
+    treeContainerRef.current?.focus({ preventScroll: true });
+    setSelectedPath(path);
+    if (event.shiftKey) {
+      const anchor = anchorPath ?? selectedPath ?? path;
+      const anchorIndex = visiblePaths.indexOf(anchor);
+      const targetIndex = visiblePaths.indexOf(path);
+      if (anchorIndex >= 0 && targetIndex >= 0) {
+        const start = Math.min(anchorIndex, targetIndex);
+        const end = Math.max(anchorIndex, targetIndex);
+        setSelectedPaths(new Set(visiblePaths.slice(start, end + 1)));
+      } else {
+        setSelectedPaths(new Set([path]));
+        setAnchorPath(path);
+      }
+      return;
+    }
+
+    if (event.ctrlKey) {
+      setSelectedPaths((current) => {
+        const next = new Set(current);
+        if (next.has(path)) next.delete(path);
+        else next.add(path);
+        return next;
+      });
+      setAnchorPath(path);
+      return;
+    }
+
+    setSelectedPaths(new Set([path]));
+    setAnchorPath(path);
+    if (kind === 'directory') toggleDirectory(path);
+    else onSelectFile(path, false);
+  };
+
+  const openItemContextMenu = (
+    event: React.MouseEvent<HTMLButtonElement>,
+    node: FileNode,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!selectedPaths.has(node.path)) selectSinglePath(node.path);
+    setContextMenu({
+      x: Math.max(8, Math.min(event.clientX, window.innerWidth - 272)),
+      y: Math.max(8, Math.min(event.clientY, window.innerHeight - 428)),
+      target: node,
+    });
+  };
 
   const handleTreeKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.shiftKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === 'a' &&
+      !(event.target instanceof HTMLElement &&
+        event.target.closest('input, textarea, [contenteditable="true"], .cm-editor, .xterm'))
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      selectAllVisiblePaths();
+      return;
+    }
+
     if (!workspace || inlineDraft) return;
 
     const currentNode = selectedPath ? findNodeByPath(fileTree, selectedPath) : null;
 
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      if (visibleNodes.length === 0) return;
-      const idx = visibleNodes.findIndex((n) => n.path === selectedPath);
-      const nextIdx = idx < 0 ? 0 : Math.min(visibleNodes.length - 1, idx + 1);
-      setSelectedPath(visibleNodes[nextIdx].path);
+      if (visiblePaths.length === 0) return;
+      const idx = visiblePaths.indexOf(selectedPath ?? '');
+      const nextIdx = idx < 0 ? 0 : Math.min(visiblePaths.length - 1, idx + 1);
+      selectSinglePath(visiblePaths[nextIdx]);
       return;
     }
 
     if (event.key === 'ArrowUp') {
       event.preventDefault();
-      if (visibleNodes.length === 0) return;
-      const idx = visibleNodes.findIndex((n) => n.path === selectedPath);
+      if (visiblePaths.length === 0) return;
+      const idx = visiblePaths.indexOf(selectedPath ?? '');
       const prevIdx = idx <= 0 ? 0 : idx - 1;
-      setSelectedPath(visibleNodes[prevIdx].path);
+      selectSinglePath(visiblePaths[prevIdx]);
       return;
     }
 
@@ -360,7 +537,7 @@ export function SideBar({
         setExpandedDirs((prev) => ({ ...prev, [currentNode.path]: false }));
       } else {
         const parent = getParentDirectory(currentNode.path);
-        if (parent) setSelectedPath(parent);
+        if (parent) selectSinglePath(parent);
       }
       return;
     }
@@ -530,7 +707,7 @@ export function SideBar({
 
       if (node.kind === 'directory') {
         const isExpanded = Boolean(expandedDirs[node.path]);
-        const isSelected = selectedPath === node.path;
+        const isSelected = selectedPaths.has(node.path);
         const isCreatingInsideThis =
           inlineDraft &&
           inlineDraft.mode !== 'rename' &&
@@ -543,21 +720,11 @@ export function SideBar({
               className={`tree-row ${isSelected ? 'is-selected' : ''} ${
                 isCut ? 'is-cut' : ''
               }`}
+              aria-selected={isSelected}
+              aria-expanded={isExpanded}
               style={{ paddingLeft }}
-              onClick={() => {
-                setSelectedPath(node.path);
-                toggleDirectory(node.path);
-              }}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                setSelectedPath(node.path);
-                setContextMenu({
-                  x: Math.min(event.clientX, window.innerWidth - 260),
-                  y: Math.min(event.clientY, window.innerHeight - 400),
-                  target: node,
-                });
-              }}
+              onClick={(event) => handleTreeItemClick(event, node.path, node.kind)}
+              onContextMenu={(event) => openItemContextMenu(event, node)}
             >
               <span className="tree-chevron">
                 {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
@@ -576,27 +743,16 @@ export function SideBar({
         );
       }
 
-      const isSelected = selectedPath === node.path;
+      const isSelected = selectedPaths.has(node.path);
       return (
         <button
           key={node.path}
           type="button"
           className={`tree-row ${isSelected ? 'is-selected' : ''} ${isCut ? 'is-cut' : ''}`}
+          aria-selected={isSelected}
           style={{ paddingLeft: paddingLeft + 18 }}
-          onClick={() => {
-            setSelectedPath(node.path);
-            onSelectFile(node.path);
-          }}
-          onContextMenu={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            setSelectedPath(node.path);
-            setContextMenu({
-              x: Math.min(event.clientX, window.innerWidth - 260),
-              y: Math.min(event.clientY, window.innerHeight - 380),
-              target: node,
-            });
-          }}
+          onClick={(event) => handleTreeItemClick(event, node.path, node.kind)}
+          onContextMenu={(event) => openItemContextMenu(event, node)}
         >
           <GruvboxFileIcon fileName={node.name} size={15} />
           <span className="tree-label">{node.name}</span>
@@ -689,6 +845,8 @@ export function SideBar({
             onContextMenu={(event) => {
               event.preventDefault();
               setSelectedPath(null);
+              setSelectedPaths(new Set());
+              setAnchorPath(null);
               setContextMenu({
                 x: Math.min(event.clientX, window.innerWidth - 260),
                 y: Math.min(event.clientY, window.innerHeight - 320),
@@ -746,6 +904,12 @@ export function SideBar({
             </div>
           ) : null}
 
+          {copyFeedback ? (
+            <div className="sidebar-copy-feedback" role="status" aria-live="polite">
+              {copyFeedback}
+            </div>
+          ) : null}
+
           <div
             ref={treeContainerRef}
             className="sidebar-content"
@@ -754,6 +918,8 @@ export function SideBar({
             onContextMenu={(event) => {
               event.preventDefault();
               setSelectedPath(null);
+              setSelectedPaths(new Set());
+              setAnchorPath(null);
               setContextMenu({
                 x: Math.min(event.clientX, window.innerWidth - 260),
                 y: Math.min(event.clientY, window.innerHeight - 300),
@@ -978,11 +1144,10 @@ export function SideBar({
             onClick={() => {
               const rel = contextTarget ? contextTarget.path : '';
               setContextMenu(null);
-              void copyPathToSystemClipboard(rel, true);
+              void copySelectedPaths(true, rel);
             }}
           >
             <span>Copy Path</span>
-            <span className="shortcut-hint">Ctrl+Alt+C</span>
           </button>
 
           <button
@@ -992,11 +1157,10 @@ export function SideBar({
             onClick={() => {
               const rel = contextTarget ? contextTarget.path : '';
               setContextMenu(null);
-              void copyPathToSystemClipboard(rel, false);
+              void copySelectedPaths(false, rel);
             }}
           >
             <span>Copy Relative Path</span>
-            <span className="shortcut-hint">Ctrl+Shift+Alt+C</span>
           </button>
 
           {contextTarget ? (

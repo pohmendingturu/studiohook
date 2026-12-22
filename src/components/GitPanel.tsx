@@ -33,6 +33,7 @@ import {
   WorkspaceRoot,
 } from '../lib/ipc';
 import { GruvboxFileIcon } from './GruvboxFileIcon';
+import type { ToastTone } from './SwipeToast';
 
 interface GitPanelProps {
   workspace: WorkspaceRoot | null;
@@ -44,6 +45,7 @@ interface GitPanelProps {
   onSelectFile: (filePath: string) => void;
   onRefreshWorkspace: () => Promise<void>;
   onFilesModified: (modifiedPaths: string[]) => Promise<void>;
+  onNotify?: (title: string, tone?: ToastTone, message?: string) => void;
 }
 
 interface ActiveDiffState {
@@ -95,6 +97,7 @@ export function GitPanel({
   onSelectFile,
   onRefreshWorkspace,
   onFilesModified,
+  onNotify,
 }: GitPanelProps) {
   const [commitMessage, setCommitMessage] = useState('');
   const [isBusy, setIsBusy] = useState(false);
@@ -115,8 +118,8 @@ export function GitPanel({
   useEffect(() => { void refreshHistory().catch(() => setHistory([])); }, [workspace?.path]);
   const runRemote = async (action: () => Promise<void>, label: string) => {
     setRemoteBusy(true); setFeedback(null);
-    try { await action(); await Promise.all([onRefreshStatus(), refreshBranches(), refreshHistory()]); setFeedback(`${label} selesai.`); }
-    catch (err) { setFeedback(extractErrorMessage(err, `${label} gagal. Periksa remote, autentikasi, upstream, atau perubahan lokal.`)); }
+    try { await action(); await Promise.all([onRefreshStatus(), refreshBranches(), refreshHistory()]); setFeedback(`${label} selesai.`); onNotify?.(`Git ${label} selesai`, 'success'); }
+    catch (err) { const message = extractErrorMessage(err, `${label} gagal. Periksa remote, autentikasi, upstream, atau perubahan lokal.`); setFeedback(message); onNotify?.(`Git ${label} gagal`, 'error', message); }
     finally { setRemoteBusy(false); }
   };
   useEffect(() => {
@@ -183,9 +186,12 @@ export function GitPanel({
       setCommitMessage('');
       setActiveDiff(null);
       setFeedback(summary);
+      onNotify?.('Git commit berhasil', 'success', summary);
       await onRefreshStatus();
     } catch (err) {
-      setFeedback(extractErrorMessage(err, 'Gagal membuat commit.'));
+      const message = extractErrorMessage(err, 'Gagal membuat commit.');
+      setFeedback(message);
+      onNotify?.('Git commit gagal', 'error', message);
     } finally {
       setIsBusy(false);
     }

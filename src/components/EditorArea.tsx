@@ -50,9 +50,10 @@ import {
 import { tags } from '@lezer/highlight';
 import { basicSetup } from 'codemirror';
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, openSearchPanel, replaceAll, replaceNext, searchKeymap } from '@codemirror/search';
-import { Braces, ChevronRight, FolderOpen, Pin, Save, X } from 'lucide-react';
+import { Braces, ChevronRight, Command, FilePlus2, FolderOpen, Pin, Save, Server, Settings, Terminal, PanelLeft, X } from 'lucide-react';
 import studiohookLogo from '../assets/studiohook-logo.svg';
 import MetallicPaint from './MetallicPaint';
+import GradientWaves from './GradientWaves';
 import {
   AppSettings,
   DocumentSymbolNode,
@@ -115,6 +116,7 @@ interface EditorAreaProps {
   tabs: OpenDocumentTab[];
   pinnedTabPaths: ReadonlySet<string>;
   activeTabPath: string | null;
+  skipEditorFocusPath?: string | null;
   themePreference: ThemePreference;
   editorSettings: AppSettings['editor'];
   saveMode: SaveMode;
@@ -167,6 +169,13 @@ interface EditorAreaProps {
   onJumpToLocation: (filePath: string, line: number, column: number) => void;
   onShowDefinitionLocations: (locations: LspLocation[]) => void;
   onOpenWorkspace: () => void;
+  recentProjects: Array<{ name: string; path: string }>;
+  onOpenRecentProject: (path: string) => void;
+  onCreateWelcomeFile: () => void;
+  onOpenWelcomeTerminal: () => void;
+  onOpenWelcomeSettings: () => void;
+  onOpenWelcomePalette: () => void;
+  onToggleWelcomeSidebar: () => void;
 }
 
 interface EditorContextMenuState {
@@ -394,7 +403,7 @@ function createHtmlBoilerplateInfoDom(): Node {
   pre.style.fontSize = '13px';
   pre.style.lineHeight = '1.45';
   pre.style.whiteSpace = 'pre';
-  pre.style.color = '#ebdbb2';
+  pre.style.color = 'var(--gb-fg)';
   return pre;
 }
 
@@ -539,25 +548,24 @@ function outdentSelectionCommand(view: EditorView): boolean {
 }
 
 const gruvboxHighlightStyle = HighlightStyle.define([
-  { tag: [tags.keyword, tags.operatorKeyword, tags.controlKeyword], color: '#fb4934' },
+  { tag: [tags.keyword, tags.operatorKeyword, tags.controlKeyword], color: 'var(--gb-red)' },
   {
     tag: [tags.function(tags.variableName), tags.function(tags.propertyName)],
-    color: '#b8bb26',
+    color: 'var(--gb-green)',
   },
-  { tag: [tags.typeName, tags.className, tags.namespace], color: '#fabd2f' },
-  { tag: [tags.string, tags.special(tags.string)], color: '#b8bb26' },
-  { tag: [tags.number, tags.bool, tags.atom], color: '#d3869b' },
-  { tag: [tags.variableName], color: '#ebdbb2' },
-  { tag: [tags.definition(tags.variableName), tags.propertyName], color: '#83a598' },
-  { tag: [tags.operator, tags.punctuation], color: '#fe8019' },
+  { tag: [tags.typeName, tags.className, tags.namespace], color: 'var(--gb-yellow)' },
+  { tag: [tags.string, tags.special(tags.string)], color: 'var(--gb-green)' },
+  { tag: [tags.number, tags.bool, tags.atom], color: 'var(--gb-purple)' },
+  { tag: [tags.variableName], color: 'var(--gb-fg)' },
+  { tag: [tags.definition(tags.variableName), tags.propertyName], color: 'var(--gb-blue)' },
+  { tag: [tags.operator, tags.punctuation], color: 'var(--gb-orange-warm)' },
   {
     tag: [tags.comment, tags.lineComment, tags.blockComment],
-    color: '#928374',
-    fontStyle: 'italic',
+    color: 'var(--gb-fg-muted)',
   },
-  { tag: [tags.heading], color: '#b8bb26', fontWeight: '700' },
-  { tag: [tags.tagName], color: '#fe8019' },
-  { tag: [tags.attributeName], color: '#fabd2f' },
+  { tag: [tags.heading], color: 'var(--gb-green)', fontWeight: '600' },
+  { tag: [tags.tagName], color: 'var(--gb-orange-warm)' },
+  { tag: [tags.attributeName], color: 'var(--gb-yellow)' },
 ]);
 
 function getStaticLanguageExtension(fileName: string): Extension | null {
@@ -618,23 +626,23 @@ function resolveInitialLanguageExtension(
   };
 }
 
-function getThemeExtension(theme: ThemePreference): Extension {
-  const bg = theme === 'gruvbox-hard' ? '#222425' : '#282828';
+function getThemeExtension(): Extension {
+  const bg = 'var(--surface-editor)';
   return [
     EditorView.theme(
       {
         '&': {
           backgroundColor: bg,
-          color: '#ebdbb2',
+          color: 'var(--gb-fg)',
         },
         '.cm-gutters': {
           backgroundColor: bg,
-          color: '#665c54',
+          color: 'var(--gb-fg-muted)',
         },
         '.cm-tooltip.cm-tooltip-hover': {
-          backgroundColor: '#242424',
-          border: '1px solid #504945',
-          color: '#ebdbb2',
+          backgroundColor: 'var(--surface-sidebar)',
+          border: '1px solid var(--gb-bg2)',
+          color: 'var(--gb-fg)',
           borderRadius: '6px',
           padding: '6px 10px',
           maxWidth: '480px',
@@ -646,14 +654,14 @@ function getThemeExtension(theme: ThemePreference): Extension {
           whiteSpace: 'pre-wrap',
         },
         '.cm-tooltip.cm-tooltip-autocomplete': {
-          backgroundColor: '#242424',
-          border: '1px solid #504945',
-          color: '#ebdbb2',
+          backgroundColor: 'var(--surface-sidebar)',
+          border: '1px solid var(--gb-bg2)',
+          color: 'var(--gb-fg)',
           borderRadius: '6px',
         },
         '.cm-tooltip-autocomplete > ul > li[aria-selected]': {
-          backgroundColor: '#3c3836',
-          color: '#fbf1c7',
+          backgroundColor: 'var(--surface-hover)',
+          color: 'var(--gb-fg-bright)',
         },
       },
       { dark: true },
@@ -941,6 +949,7 @@ function EditorPane({
   tabs,
   pinnedTabPaths,
   activeTabPath,
+  skipEditorFocusPath,
   themePreference,
   editorSettings,
   saveMode,
@@ -971,6 +980,13 @@ function EditorPane({
   onJumpToLocation,
   onShowDefinitionLocations,
   onOpenWorkspace,
+  recentProjects,
+  onOpenRecentProject,
+  onCreateWelcomeFile,
+  onOpenWelcomeTerminal,
+  onOpenWelcomeSettings,
+  onOpenWelcomePalette,
+  onToggleWelcomeSidebar,
 }: EditorAreaProps & { paneId: 'primary' | 'secondary' }) {
   const [currentLine, setCurrentLine] = useState(1);
   const [minimapView, setMinimapView] = useState<EditorView | null>(null);
@@ -1562,7 +1578,7 @@ function EditorPane({
           lintGutter(),
           ...buildLspExtensions(),
           languageCompartment.of([]),
-          themeCompartment.of(getThemeExtension(themePreference)),
+          themeCompartment.of(getThemeExtension()),
           editorSettingsCompartment.of(
             getEditorSettingsExtension(editorSettings, ''),
           ),
@@ -1613,7 +1629,7 @@ function EditorPane({
             lintGutter(),
             ...buildLspExtensions(),
             languageCompartmentRef.current.of(extension),
-            themeCompartmentRef.current.of(getThemeExtension(themePreference)),
+            themeCompartmentRef.current.of(getThemeExtension()),
             editorSettingsCompartmentRef.current.of(
               getEditorSettingsExtension(editorSettings, tab.name),
             ),
@@ -1680,7 +1696,7 @@ function EditorPane({
           lintGutter(),
           ...buildLspExtensions(),
           languageCompartment.of(initialLanguageExt),
-          themeCompartment.of(getThemeExtension(themePreference)),
+          themeCompartment.of(getThemeExtension()),
           editorSettingsCompartment.of(
             getEditorSettingsExtension(editorSettings, targetName),
           ),
@@ -1695,7 +1711,7 @@ function EditorPane({
     view.dispatch({
       effects: [
         languageCompartment.reconfigure(initialLanguageExt),
-        themeCompartment.reconfigure(getThemeExtension(themePreference)),
+        themeCompartment.reconfigure(getThemeExtension()),
         editorSettingsCompartment.reconfigure(
           getEditorSettingsExtension(editorSettings, targetName),
         ),
@@ -1708,7 +1724,7 @@ function EditorPane({
     callbacksRef.current.onCursorChange(lineInfo.number, head - lineInfo.from + 1);
     emitSessionPositions();
     minimapRefreshRef.current?.();
-    view.focus();
+    if (skipEditorFocusPath !== targetPath) view.focus();
 
     const requestId = ++languageLoadSeqRef.current;
     if (!pendingDescription) {
@@ -1903,7 +1919,7 @@ function EditorPane({
     const view = viewRef.current;
     if (!view || !activeTab) return;
     view.dispatch({
-      effects: themeCompartmentRef.current.reconfigure(getThemeExtension(themePreference)),
+      effects: themeCompartmentRef.current.reconfigure(getThemeExtension()),
     });
   }, [themePreference, activeTab]);
 
@@ -2064,43 +2080,48 @@ function EditorPane({
       <main className="editor-area">
         {editorNoticeBanner}
         <div className="editor-welcome">
-          <div className="rh-card welcome-card">
-            <div style={{ width: 180, height: 180, margin: '0 auto 12px' }} aria-hidden="true">
-              <MetallicPaint imageSrc={studiohookLogo} color="#fe8019" />
+          <GradientWaves
+            horizonColor="#611511"
+            waveColor="#B62602"
+            crestColor="#FCB42C"
+            backgroundColor="transparent"
+            quality="medium"
+            speed={0.35}
+            amplitude={2.2}
+            relief={0.9}
+            lightAngle={120}
+            grain={0.12}
+            mouseInteraction
+            swellOnClick
+            opacity={1}
+            brightness={1}
+          />
+          <div className="welcome-layout">
+            <header className="welcome-header">
+              <div className="welcome-logo" aria-hidden="true"><MetallicPaint imageSrc={studiohookLogo} color="#fe8019" /></div>
+              <div><h1>StudioHook</h1><p>Lightweight Code Editor</p></div>
+            </header>
+            <div className="welcome-columns">
+              <section className="welcome-section" aria-labelledby="welcome-start-heading">
+                <h2 id="welcome-start-heading">Start</h2>
+                <button className="welcome-action" type="button" onClick={onCreateWelcomeFile}><FilePlus2 size={17}/><span>New File...</span><kbd>Ctrl+N</kbd></button>
+                <button className="welcome-action" type="button" onClick={onOpenWorkspace}><FolderOpen size={17}/><span>Open Folder...</span><kbd>Ctrl+O</kbd></button>
+                <button className="welcome-action" type="button" onClick={onOpenWelcomeTerminal}><Terminal size={17}/><span>Open Terminal</span><kbd>Ctrl+J</kbd></button>
+                <button className="welcome-action" type="button" onClick={onOpenWelcomeSettings}><Settings size={17}/><span>Open Settings...</span><kbd>Ctrl+,</kbd></button>
+                <h2 className="welcome-subheading">Recent</h2>
+                {recentProjects.length ? recentProjects.slice(0, 8).map((project) => (
+                  <button className="welcome-recent" type="button" key={project.path} onClick={() => onOpenRecentProject(project.path)} title={project.path}>
+                    <span>{project.name}</span><small>{project.path}</small>
+                  </button>
+                )) : <p className="welcome-empty">Belum ada folder terbaru.</p>}
+              </section>
+              <section className="welcome-section" aria-labelledby="welcome-guide-heading">
+                <h2 id="welcome-guide-heading">Quick Guide</h2>
+                <button className="welcome-guide-card" type="button" onClick={onOpenWelcomePalette}><Command size={18}/><span><strong>Command Palette</strong><small>Jalankan perintah StudioHook</small></span><kbd>F1 / Ctrl+Shift+P</kbd></button>
+                <button className="welcome-guide-card" type="button" onClick={onToggleWelcomeSidebar}><PanelLeft size={18}/><span><strong>Toggle Side Bar</strong><small>Buka Explorer, Search, atau Git</small></span><kbd>Ctrl+B</kbd></button>
+                <button className="welcome-guide-card" type="button" onClick={onOpenWelcomeSettings}><Server size={18}/><span><strong>Periksa Status Server LSP</strong><small>Lihat server bahasa yang tersedia</small></span><kbd>Settings</kbd></button>
+              </section>
             </div>
-            <div className="welcome-card-title">StudioHook</div>
-            <div className="card-subtitle">Gruvbox Material • Fedora Workstation</div>
-            <span>
-              Buka folder proyek untuk menyunting berkas dan menjalankan shell interaktif.
-            </span>
-
-            <div className="shortcut-grid">
-              <div className="shortcut-row">
-                <span>Buka Folder Proyek</span>
-                <span className="shortcut-hint">Ctrl+O</span>
-              </div>
-              <div className="shortcut-row">
-                <span>File Baru / Folder Baru</span>
-                <span className="shortcut-hint">Ctrl+N / Ctrl+Shift+N</span>
-              </div>
-              <div className="shortcut-row">
-                <span>Toggle Side Bar / Panel Bawah</span>
-                <span className="shortcut-hint">Ctrl+B / Ctrl+J</span>
-              </div>
-              <div className="shortcut-row">
-                <span>Command Palette</span>
-                <span className="shortcut-hint">F1 / Ctrl+Shift+P</span>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              className="primary-action-btn"
-              onClick={onOpenWorkspace}
-            >
-              <FolderOpen size={14} />
-              <span>Buka Folder Proyek</span>
-            </button>
           </div>
         </div>
       </main>

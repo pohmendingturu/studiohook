@@ -15,6 +15,7 @@ import {
   OpenDocumentTab,
 } from './components/EditorArea';
 import { GitPanel } from './components/GitPanel';
+import { ToastProvider, useToast } from './components/ToastProvider';
 import { RecentProjectsModal } from './components/RecentProjectsModal';
 import { SearchPanel } from './components/SearchPanel';
 import { SymbolPicker, SymbolPickerItem } from './components/SymbolPicker';
@@ -66,6 +67,7 @@ import {
   renameEntry,
   recordActiveWorkspace,
   RuntimeEnvironment,
+  RecentProject,
   saveSettings,
   formatDocument,
   saveFileAs,
@@ -235,7 +237,8 @@ function safeSessionPosition(
   return Math.min(Math.max(Math.trunc(value), fallback), maximum);
 }
 
-export function App() {
+function AppContent() {
+  const { notify } = useToast();
   const [runtimeEnv, setRuntimeEnv] = useState<RuntimeEnvironment>({
     appName: 'StudioHook',
     appVersion: '0.1.0',
@@ -251,8 +254,24 @@ export function App() {
   const themePreference: ThemePreference = settings.theme;
   const [saveMode, setSaveMode] = useState<SaveMode>(readInitialSaveMode);
   const [activeModule, setActiveModule] = useState<ActivityModule>('explorer');
-  const [isSideBarOpen, setIsSideBarOpen] = useState(true);
-  const [isBottomPanelOpen, setIsBottomPanelOpen] = useState(true);
+  const [isSideBarOpen, setIsSideBarOpen] = useState(false);
+  const [isBottomPanelOpen, setIsBottomPanelOpen] = useState(false);
+  const [bottomPanelHeight, setBottomPanelHeight] = useState(204);
+  const [isBottomPanelResizing, setIsBottomPanelResizing] = useState(false);
+  const centerStackRef = useRef<HTMLDivElement | null>(null);
+  const bottomPanelDragRef = useRef<{ pointerId: number; startY: number; startHeight: number } | null>(null);
+  useEffect(() => {
+    const centerStack = centerStackRef.current;
+    if (!centerStack) return;
+    const clampPanelHeight = () => {
+      const maximum = Math.max(120, Math.min(centerStack.clientHeight * 0.75, centerStack.clientHeight - 125));
+      setBottomPanelHeight((height) => Math.min(maximum, Math.max(120, height)));
+    };
+    const observer = new ResizeObserver(clampPanelHeight);
+    observer.observe(centerStack);
+    clampPanelHeight();
+    return () => observer.disconnect();
+  }, []);
   const [bottomPanelTab, setBottomPanelTab] =
     useState<BottomPanelTab>('terminal');
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
@@ -260,9 +279,20 @@ export function App() {
   const [symbolPickerItems, setSymbolPickerItems] = useState<SymbolPickerItem[]>([]);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isRecentProjectsOpen, setIsRecentProjectsOpen] = useState(false);
+  const [recentProjects, setRecentProjects] = useState<RecentProject[]>([]);
   const [recentProjectFeedback, setRecentProjectFeedback] = useState<string | null>(
     null,
   );
+
+  useEffect(() => {
+    let active = true;
+    void getRecentProjects().then((projects) => {
+      if (active) setRecentProjects(projects);
+    }).catch(() => {
+      if (active) setRecentProjects([]);
+    });
+    return () => { active = false; };
+  }, []);
 
   const [workspace, setWorkspace] = useState<WorkspaceRoot | null>(null);
   const [fileTree, setFileTree] = useState<FileNode[]>([]);
@@ -326,6 +356,7 @@ export function App() {
   const [searchFocusNonce, setSearchFocusNonce] = useState(0);
   const [searchReplaceNonce, setSearchReplaceNonce] = useState(0);
   const [explorerFocusNonce, setExplorerFocusNonce] = useState(0);
+  const [skipEditorFocusPath, setSkipEditorFocusPath] = useState<string | null>(null);
   const [terminalFocusNonce, setTerminalFocusNonce] = useState(0);
 
   const latestContentsRef = useRef(new Map<string, string>());
@@ -370,6 +401,10 @@ export function App() {
   pinnedTabPathsRef.current = pinnedTabPaths;
   activeTabPathRef.current = activeTabPath;
   workspacePathRef.current = workspace?.path ?? null;
+
+  useEffect(() => {
+    setSkipEditorFocusPath(null);
+  }, [activeTabPath]);
 
   const setPathConflict = useCallback(
     (path: string, conflict: EditorFileConflict | null) => {
@@ -1486,29 +1521,35 @@ export function App() {
 
   const handleDeleteEntry = useCallback(
     async (targetPath: string) => {
-      markSelfWrite(targetPath, true);
-      await deleteEntry(targetPath);
-      await refreshWorkspaceTree();
-      void refreshGitStatus();
+      try {
+        markSelfWrite(targetPath, true);
+        await deleteEntry(targetPath);
+        await refreshWorkspaceTree();
+        void refreshGitStatus();
 
-      for (const tab of openTabsRef.current) {
-        if (isPathOrDescendant(tab.path, targetPath)) {
-          pauseAutoSaveForConflict(tab.path, { kind: 'deleted' }, false);
+        for (const tab of openTabsRef.current) {
+          if (isPathOrDescendant(tab.path, targetPath)) {
+            pauseAutoSaveForConflict(tab.path, { kind: 'deleted' }, false);
+          }
         }
-      }
 
-      setExplorerClipboard((prev) =>
-        prev &&
-        (prev.path === targetPath || prev.path.startsWith(`${targetPath}/`))
-          ? null
-          : prev,
-      );
+        setExplorerClipboard((prev) =>
+          prev &&
+          (prev.path === targetPath || prev.path.startsWith(`${targetPath}/`))
+            ? null
+            : prev,
+        );
+        notify('Item dihapus', 'warning', targetPath);
+      } catch (error) {
+        notify('Gagal menghapus item', 'error', error instanceof Error ? error.message : 'Operasi tidak berhasil.');
+      }
     },
     [
       markSelfWrite,
       pauseAutoSaveForConflict,
       refreshGitStatus,
       refreshWorkspaceTree,
+      notify,
     ],
   );
 
@@ -2523,7 +2564,8 @@ export function App() {
   const handleSaveSettings = useCallback(async (nextSettings: AppSettings) => {
     const savedSettings = await saveSettings(nextSettings);
     setSettings(savedSettings);
-  }, []);
+    notify('Pengaturan disimpan', 'success');
+  }, [notify]);
 
   const handleOpenSettings = useCallback(() => {
     clearPendingChord();
@@ -2545,9 +2587,9 @@ export function App() {
     };
     setSettings(nextSettings);
     void saveSettings(nextSettings)
-      .then(setSettings)
-      .catch(() => {});
-  }, [settings]);
+      .then((saved) => { setSettings(saved); notify('Tema diperbarui', 'success'); })
+      .catch(() => notify('Gagal menyimpan tema', 'error'));
+  }, [notify, settings]);
 
   const handleJumpToLocation = useCallback(
     async (filePath: string, line: number, column: number) => {
@@ -3283,6 +3325,7 @@ export function App() {
               onSelectFile={(path) => void handleOpenFile(path)}
               onRefreshWorkspace={refreshWorkspaceTree}
               onFilesModified={handleGitFilesModified}
+              onNotify={notify}
             />
           ) : (
             <SideBar
@@ -3298,7 +3341,12 @@ export function App() {
                 void refreshWorkspaceTree();
                 void refreshGitStatus();
               }}
-              onSelectFile={(path) => void handleOpenFile(path)}
+              onSelectFile={(path, focusEditor = true) => {
+                setSkipEditorFocusPath(
+                  focusEditor || path === activeTabPath ? null : path,
+                );
+                void handleOpenFile(path);
+              }}
               onSelectSymbol={(line, column) => {
                 if (!activeTabPath) return;
                 void handleJumpToLocation(activeTabPath, line, column);
@@ -3316,7 +3364,10 @@ export function App() {
           )
         ) : null}
 
-        <div className="center-stack">
+        <div
+          ref={centerStackRef}
+          className={`center-stack${isBottomPanelResizing ? ' is-resizing-bottom-panel' : ''}`}
+        >
           <div className={`workbench-main${isSettingsOpen ? ' has-settings-panel' : ''}`}>
           <div className="editor-view-slot editor-column">
             <EditorArea
@@ -3329,6 +3380,7 @@ export function App() {
               tabs={openTabs}
               pinnedTabPaths={pinnedTabPaths}
               activeTabPath={activeTabPath}
+              skipEditorFocusPath={skipEditorFocusPath}
               themePreference={themePreference}
               editorSettings={settings.editor}
               saveMode={saveMode}
@@ -3376,6 +3428,13 @@ export function App() {
               }
               onShowDefinitionLocations={handleShowDefinitionLocations}
               onOpenWorkspace={() => void handleOpenWorkspace()}
+              recentProjects={recentProjects}
+              onOpenRecentProject={(path) => void handleOpenRecentProject(path)}
+              onCreateWelcomeFile={() => workspace ? handleTriggerCreate('file') : void handleOpenWorkspace()}
+              onOpenWelcomeTerminal={() => { setIsBottomPanelOpen(true); setBottomPanelTab('terminal'); }}
+              onOpenWelcomeSettings={handleOpenSettings}
+              onOpenWelcomePalette={() => setIsPaletteOpen(true)}
+              onToggleWelcomeSidebar={() => setIsSideBarOpen((open) => !open)}
             />
           </div>
 
@@ -3393,7 +3452,66 @@ export function App() {
           </div>
 
           {isBottomPanelOpen ? (
-            <BottomPanel
+            <div className="bottom-panel-region">
+              <div
+                className={`bottom-panel-splitter${isBottomPanelResizing ? ' is-dragging' : ''}`}
+                role="separator"
+                aria-orientation="horizontal"
+                aria-label="Ubah tinggi panel terminal"
+                aria-valuemin={120}
+                aria-valuemax={Math.max(120, Math.min(
+                  (centerStackRef.current?.clientHeight ?? window.innerHeight) * 0.75,
+                  (centerStackRef.current?.clientHeight ?? window.innerHeight) - 125,
+                ))}
+                aria-valuenow={bottomPanelHeight}
+                aria-valuetext={`${Math.round(bottomPanelHeight)} piksel`}
+                tabIndex={0}
+                onPointerDown={(event) => {
+                  if (event.button !== 0) return;
+                  event.preventDefault();
+                  bottomPanelDragRef.current = {
+                    pointerId: event.pointerId,
+                    startY: event.clientY,
+                    startHeight: bottomPanelHeight,
+                  };
+                  event.currentTarget.setPointerCapture(event.pointerId);
+                  setIsBottomPanelResizing(true);
+                }}
+                onPointerMove={(event) => {
+                  const drag = bottomPanelDragRef.current;
+                  if (!drag || drag.pointerId !== event.pointerId) return;
+                  const availableHeight = centerStackRef.current?.clientHeight ?? window.innerHeight;
+                  const maximum = Math.max(120, Math.min(availableHeight * 0.75, availableHeight - 125));
+                  const nextHeight = drag.startHeight + drag.startY - event.clientY;
+                  setBottomPanelHeight(Math.min(maximum, Math.max(120, nextHeight)));
+                }}
+                onPointerUp={(event) => {
+                  if (bottomPanelDragRef.current?.pointerId !== event.pointerId) return;
+                  bottomPanelDragRef.current = null;
+                  setIsBottomPanelResizing(false);
+                  if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                    event.currentTarget.releasePointerCapture(event.pointerId);
+                  }
+                }}
+                onPointerCancel={() => {
+                  bottomPanelDragRef.current = null;
+                  setIsBottomPanelResizing(false);
+                }}
+                onLostPointerCapture={() => {
+                  bottomPanelDragRef.current = null;
+                  setIsBottomPanelResizing(false);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+                  event.preventDefault();
+                  const availableHeight = centerStackRef.current?.clientHeight ?? window.innerHeight;
+                  const maximum = Math.max(120, Math.min(availableHeight * 0.75, availableHeight - 125));
+                  const delta = event.key === 'ArrowUp' ? 16 : -16;
+                  setBottomPanelHeight((height) => Math.min(maximum, Math.max(120, height + delta)));
+                }}
+              />
+              <div className="bottom-panel-slot" style={{ height: bottomPanelHeight }}>
+                <BottomPanel
               workspacePath={workspace ? workspace.path : null}
               themePreference={themePreference}
               terminalSettings={settings.terminal}
@@ -3408,7 +3526,9 @@ export function App() {
                 void handleJumpToLocation(filePath, line, column)
               }
               onClosePanel={() => setIsBottomPanelOpen(false)}
-            />
+                />
+              </div>
+            </div>
           ) : null}
         </div>
       </div>
@@ -3463,4 +3583,8 @@ export function App() {
       ) : null}
     </div>
   );
+}
+
+export function App() {
+  return <ToastProvider><AppContent /></ToastProvider>;
 }
