@@ -81,6 +81,7 @@ import {
 
 const SAVE_MODE_STORAGE_KEY = 'studiohook.saveMode';
 const AUTO_SAVE_DELAY_MS = 800;
+const MAX_OPEN_TABS = 8;
 const CHORD_TIMEOUT_MS = 1500;
 const WATCHER_BATCH_DELAY_MS = 120;
 const SELF_WRITE_SUPPRESSION_MS = 1600;
@@ -356,6 +357,7 @@ export function App() {
   const watcherProcessingRef = useRef<Promise<void>>(Promise.resolve());
   const lspVersionsRef = useRef(new Map<string, number>());
   const autoSaveTimersRef = useRef(new Map<string, number>());
+  const saveOperationsRef = useRef(new Map<string, Promise<boolean>>());
   const gitRequestSeqRef = useRef(0);
   const pendingChordRef = useRef<'ctrl-k' | null>(null);
   const chordTimerRef = useRef<number | null>(null);
@@ -825,6 +827,35 @@ export function App() {
     [bumpDocumentEpoch, clearAutoSaveTimer, setPathConflict],
   );
 
+  const addTabWithinLimit = useCallback(
+    (tab: OpenDocumentTab) => {
+      let nextTabs = openTabsRef.current.filter((item) => item.path !== tab.path);
+      while (nextTabs.length >= MAX_OPEN_TABS) {
+        const evicted = nextTabs.find(
+          (item) => !pinnedTabPathsRef.current.has(item.path) && !item.isDirty,
+        );
+        if (!evicted) {
+          showEditorNotice(
+            { message: 'Batas 8 tab tercapai. Semua tab yang tersisa dipin atau memiliki perubahan belum disimpan.' },
+            'Simpan atau tutup tab sebelum membuka berkas lain.',
+          );
+          return false;
+        }
+        teardownDocumentIntelligence(evicted.path);
+        nextTabs = nextTabs.filter((item) => item.path !== evicted.path);
+        if (secondaryTabPath === evicted.path) {
+          setSecondaryTabPath(null);
+          setActivePaneId('primary');
+        }
+      }
+      nextTabs.push(tab);
+      openTabsRef.current = nextTabs;
+      setOpenTabs(nextTabs);
+      return true;
+    },
+    [secondaryTabPath, setActivePaneId, setSecondaryTabPath, showEditorNotice, teardownDocumentIntelligence],
+  );
+
   const pauseAutoSaveForConflict = useCallback(
     (path: string, conflict: EditorFileConflict, markDirty: boolean) => {
       clearAutoSaveTimer(path);
@@ -849,23 +880,24 @@ export function App() {
 
   const handleOpenFile = useCallback(
     async (filePath: string) => {
-      const existing = openTabs.find((tab) => tab.path === filePath);
+      const existing = openTabsRef.current.find((tab) => tab.path === filePath);
       if (existing) {
         setActiveTabPath(filePath);
         return;
       }
       try {
         const doc = await readFileContent(filePath);
-        setOpenTabs((prev) => [
-          ...prev,
-          {
-            path: doc.path,
-            name: doc.name,
-            language: doc.language,
-            content: doc.content,
-            isDirty: false,
-          },
-        ]);
+        if (openTabsRef.current.some((tab) => tab.path === doc.path)) {
+          setActiveTabPath(doc.path);
+          return;
+        }
+        if (!addTabWithinLimit({
+          path: doc.path,
+          name: doc.name,
+          language: doc.language,
+          content: doc.content,
+          isDirty: false,
+        })) return;
         setActiveTabPath(doc.path);
         setCursorPosition({ line: 1, column: 1 });
         void initializeDocumentIntelligence(doc.path, doc.content);
@@ -873,7 +905,7 @@ export function App() {
         showEditorNotice(error, 'Gagal membuka berkas.');
       }
     },
-    [initializeDocumentIntelligence, openTabs, showEditorNotice],
+    [addTabWithinLimit, initializeDocumentIntelligence, showEditorNotice],
   );
 
   const handleWorkspaceOpened = useCallback(async (
@@ -954,7 +986,7 @@ export function App() {
     const restorePositions = new Map<string, WorkspaceSessionTab>();
     const restoredTabs: OpenDocumentTab[] = [];
     if (savedSession && Array.isArray(savedSession.tabs)) {
-      for (const savedPosition of savedSession.tabs) {
+      for (const savedPosition of savedSession.tabs.slice(0, MAX_OPEN_TABS)) {
         if (
           typeof savedPosition.path !== 'string' ||
           !Number.isFinite(savedPosition.line) ||
@@ -1293,21 +1325,20 @@ export function App() {
       setPathConflict(doc.path, null);
       await refreshWorkspaceTree();
       void refreshGitStatus();
-      setOpenTabs((prev) => [
-        ...prev.filter((t) => t.path !== doc.path),
-        {
-          path: doc.path,
-          name: doc.name,
-          language: doc.language,
-          content: doc.content,
-          isDirty: false,
-        },
-      ]);
+      const added = addTabWithinLimit({
+        path: doc.path,
+        name: doc.name,
+        language: doc.language,
+        content: doc.content,
+        isDirty: false,
+      });
+      if (!added) return;
       setActiveTabPath(doc.path);
       setCursorPosition({ line: 1, column: 1 });
       void initializeDocumentIntelligence(doc.path, doc.content);
     },
     [
+      addTabWithinLimit,
       initializeDocumentIntelligence,
       markSelfWrite,
       refreshGitStatus,
@@ -1744,17 +1775,18 @@ export function App() {
     [openTabs, pinnedTabPaths],
   );
 
-  const handleSaveTab = useCallback(
+  const performSaveTab = useCallback(
     async (path: string, content: string) => {
       clearAutoSaveTimer(path);
       let contentToSave = content;
+      let formatNotice: string | null = null;
       if (settings.editor.formatOnSave) {
         try {
           const result = await formatDocument(path, content);
           if (result.formatted) contentToSave = result.content;
-          else if (result.message) setEditorNotice({ id: Date.now(), message: `${result.message} Isi asli disimpan.` });
+          else if (result.message) formatNotice = `${result.message} Isi asli disimpan.`;
         } catch {
-          setEditorNotice({ id: Date.now(), message: 'Formatter gagal. Isi asli tetap disimpan.' });
+          formatNotice = 'Formatter gagal. Isi asli tetap disimpan.';
         }
       }
       markSelfWrite(path);
@@ -1766,7 +1798,7 @@ export function App() {
         return false;
       }
       markSelfWrite(path);
-      setEditorNotice(null);
+      setEditorNotice(formatNotice ? { id: Date.now(), message: formatNotice } : null);
       autoSavePausedRef.current.delete(path);
       setPathConflict(path, null);
       const latestText = latestContentsRef.current.get(path) ?? content;
@@ -1790,6 +1822,21 @@ export function App() {
       setPathConflict,
       showEditorNotice,
     ],
+  );
+
+  const handleSaveTab = useCallback(
+    (path: string, content: string) => {
+      const previous = saveOperationsRef.current.get(path) ?? Promise.resolve(true);
+      const operation = previous.catch(() => false).then(() => performSaveTab(path, content));
+      saveOperationsRef.current.set(path, operation);
+      void operation.finally(() => {
+        if (saveOperationsRef.current.get(path) === operation) {
+          saveOperationsRef.current.delete(path);
+        }
+      });
+      return operation;
+    },
+    [performSaveTab],
   );
 
   const scheduleAutoSave = useCallback(
@@ -3192,12 +3239,23 @@ export function App() {
           isSideBarOpen={isSideBarOpen}
           isBottomPanelOpen={isBottomPanelOpen}
           isSettingsOpen={isSettingsOpen}
+          splitOrientation={splitOrientation}
           gitChangeCount={gitChangeCount}
           onSelectModule={handleSelectActivityModule}
           onToggleTerminal={handleToggleTerminal}
           onOpenWorkspace={() => void handleOpenWorkspace()}
           onOpenCommandPalette={() => setIsPaletteOpen(true)}
           onOpenSettings={handleOpenSettings}
+          onOpenSplit={(orientation) => {
+            setSplitOrientation(orientation);
+            const other = openTabs.find((tab) => tab.path !== activeTabPath);
+            setSecondaryTabPath(other?.path ?? null);
+          }}
+          onCloseSplit={() => {
+            setSplitOrientation(null);
+            setSecondaryTabPath(null);
+            setActivePaneId('primary');
+          }}
         />
 
         {isSideBarOpen ? (
@@ -3259,65 +3317,80 @@ export function App() {
         ) : null}
 
         <div className="center-stack">
-          <EditorArea
-            splitOrientation={splitOrientation}
-            activePaneId={activePaneId}
-            secondaryTabPath={secondaryTabPath}
-            onSetSplitOrientation={setSplitOrientation}
-            onSetActivePaneId={setActivePaneId}
-            onSetSecondaryTabPath={setSecondaryTabPath}
-            workspacePath={workspace ? workspace.path : null}
-            tabs={openTabs}
-            pinnedTabPaths={pinnedTabPaths}
-            activeTabPath={activeTabPath}
-            themePreference={themePreference}
-            editorSettings={settings.editor}
-            saveMode={saveMode}
-            conflict={activeTabPath ? conflictsByPath[activeTabPath] ?? null : null}
-            externalDiff={externalDiff}
-            diagnostics={activeDiagnostics}
-            lspStatusesByPath={lspStatusesByPath}
-            onLspRequestError={(path, message) =>
-              setLspStatusesByPath((previous) => {
-                const current = previous[path];
-                if (!current) return previous;
-                return { ...previous, [path]: { ...current, message } };
-              })
-            }
-            symbols={activeSymbols}
-            jumpTarget={jumpTarget}
-            actionRequest={editorActionRequest}
-            editorNotice={editorNotice}
-            pathMigrations={pathMigrations}
-            sessionRestore={sessionRestore}
-            onSessionPositionsChange={handleSessionPositionsChange}
-            onDismissEditorNotice={(id) =>
-              setEditorNotice((current) => (current?.id === id ? null : current))
-            }
-            onSelectTab={setActiveTabPath}
-            onCloseTab={handleCloseTab}
-            onTogglePinTab={handleTogglePinTab}
-            onCloseOtherTabs={handleCloseOtherTabs}
-            onCloseAllTabs={handleCloseAllTabs}
-            onDirtyChange={handleDirtyChange}
-            onDocumentChange={handleDocumentChange}
-            onSaveTab={(path, content) => void handleSaveTab(path, content)}
-            onResolveConflict={(path, action) =>
-              void handleResolveConflict(path, action)
-            }
-            onOpenExternalDiff={(path) => void handleOpenExternalDiff(path)}
-            onCloseExternalDiff={() => setExternalDiff(null)}
-            onSaveConflictCopy={(path) => {
-              setActiveTabPath(path);
-              void handleSaveAs();
-            }}
-            onCursorChange={(line, column) => setCursorPosition({ line, column })}
-            onJumpToLocation={(filePath, line, column) =>
-              void handleJumpToLocation(filePath, line, column)
-            }
-            onShowDefinitionLocations={handleShowDefinitionLocations}
-            onOpenWorkspace={() => void handleOpenWorkspace()}
-          />
+          <div className={`workbench-main${isSettingsOpen ? ' has-settings-panel' : ''}`}>
+          <div className="editor-view-slot editor-column">
+            <EditorArea
+              splitOrientation={splitOrientation}
+              activePaneId={activePaneId}
+              secondaryTabPath={secondaryTabPath}
+              onSetActivePaneId={setActivePaneId}
+              onSetSecondaryTabPath={setSecondaryTabPath}
+              workspacePath={workspace ? workspace.path : null}
+              tabs={openTabs}
+              pinnedTabPaths={pinnedTabPaths}
+              activeTabPath={activeTabPath}
+              themePreference={themePreference}
+              editorSettings={settings.editor}
+              saveMode={saveMode}
+              conflict={activeTabPath ? conflictsByPath[activeTabPath] ?? null : null}
+              externalDiff={externalDiff}
+              diagnostics={activeDiagnostics}
+              lspStatusesByPath={lspStatusesByPath}
+              onLspRequestError={(path, message) =>
+                setLspStatusesByPath((previous) => {
+                  const current = previous[path];
+                  if (!current) return previous;
+                  return { ...previous, [path]: { ...current, message } };
+                })
+              }
+              symbols={activeSymbols}
+              jumpTarget={jumpTarget}
+              actionRequest={editorActionRequest}
+              editorNotice={editorNotice}
+              pathMigrations={pathMigrations}
+              sessionRestore={sessionRestore}
+              onSessionPositionsChange={handleSessionPositionsChange}
+              onDismissEditorNotice={(id) =>
+                setEditorNotice((current) => (current?.id === id ? null : current))
+              }
+              onSelectTab={setActiveTabPath}
+              onCloseTab={handleCloseTab}
+              onTogglePinTab={handleTogglePinTab}
+              onCloseOtherTabs={handleCloseOtherTabs}
+              onCloseAllTabs={handleCloseAllTabs}
+              onDirtyChange={handleDirtyChange}
+              onDocumentChange={handleDocumentChange}
+              onSaveTab={(path, content) => void handleSaveTab(path, content)}
+              onResolveConflict={(path, action) =>
+                void handleResolveConflict(path, action)
+              }
+              onOpenExternalDiff={(path) => void handleOpenExternalDiff(path)}
+              onCloseExternalDiff={() => setExternalDiff(null)}
+              onSaveConflictCopy={(path) => {
+                setActiveTabPath(path);
+                void handleSaveAs();
+              }}
+              onCursorChange={(line, column) => setCursorPosition({ line, column })}
+              onJumpToLocation={(filePath, line, column) =>
+                void handleJumpToLocation(filePath, line, column)
+              }
+              onShowDefinitionLocations={handleShowDefinitionLocations}
+              onOpenWorkspace={() => void handleOpenWorkspace()}
+            />
+          </div>
+
+          {isSettingsOpen ? (
+            <div className="settings-panel-slot">
+              <SettingsModal
+                settings={settings}
+                saveMode={saveMode}
+                onChangeSaveMode={handleSaveModeChange}
+                onSaveSettings={handleSaveSettings}
+                onClose={() => setIsSettingsOpen(false)}
+              />
+            </div>
+          ) : null}
+          </div>
 
           {isBottomPanelOpen ? (
             <BottomPanel
@@ -3326,6 +3399,7 @@ export function App() {
               terminalSettings={settings.terminal}
               activeTab={bottomPanelTab}
               diagnostics={allDiagnostics}
+              activeFilePath={activeTabPath}
               lspStatus={activeLspStatus}
               commandRequest={terminalCommandRequest}
               terminalFocusNonce={terminalFocusNonce}
@@ -3379,16 +3453,6 @@ export function App() {
         onSelect={(item) => { setSymbolPickerMode(null); void handleJumpToLocation(item.filePath, item.line, item.column); }}
         onClose={() => setSymbolPickerMode(null)}
       /> : null}
-
-      {isSettingsOpen ? (
-        <SettingsModal
-          settings={settings}
-          saveMode={saveMode}
-          onChangeSaveMode={handleSaveModeChange}
-          onSaveSettings={handleSaveSettings}
-          onClose={() => setIsSettingsOpen(false)}
-        />
-      ) : null}
 
       {isRecentProjectsOpen ? (
         <RecentProjectsModal

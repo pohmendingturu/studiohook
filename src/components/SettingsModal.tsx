@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
-import { AppSettings } from '../lib/ipc';
+import { LoaderCircle, RefreshCw, X } from 'lucide-react';
+import { AppSettings, listLspServers, LspServerAvailability } from '../lib/ipc';
 import type { SaveMode } from './SideBar';
 
 interface SettingsModalProps {
@@ -33,12 +33,38 @@ export function SettingsModal({
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const dialogRef = useRef<HTMLElement | null>(null);
+  const [lspServers, setLspServers] = useState<LspServerAvailability[]>([]);
+  const [lspLoading, setLspLoading] = useState(false);
+  const [lspError, setLspError] = useState<string | null>(null);
+  const lspRequestSequenceRef = useRef(0);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     setDraft(settings);
   }, [settings]);
+
+  const refreshLspServers = async () => {
+    const requestSequence = ++lspRequestSequenceRef.current;
+    setLspLoading(true);
+    setLspError(null);
+    try {
+      const servers = await listLspServers();
+      if (requestSequence === lspRequestSequenceRef.current) setLspServers(servers);
+    } catch {
+      if (requestSequence === lspRequestSequenceRef.current) {
+        setLspError('Status server LSP tidak dapat diperiksa. Pastikan PATH aplikasi tersedia, lalu coba muat ulang.');
+      }
+    } finally {
+      if (requestSequence === lspRequestSequenceRef.current) setLspLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshLspServers();
+    return () => {
+      lspRequestSequenceRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     const previouslyFocused = document.activeElement;
@@ -51,32 +77,10 @@ export function SettingsModal({
   }, []);
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    event.stopPropagation();
     if (event.key === 'Escape') {
       event.preventDefault();
-      event.stopPropagation();
       onClose();
-      return;
-    }
-
-    if (event.key !== 'Tab') return;
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    const focusableElements = dialog.querySelectorAll<HTMLElement>(
-      'button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])',
-    );
-    const first = focusableElements.item(0);
-    const last = focusableElements.item(focusableElements.length - 1);
-    if (!first || !last) {
-      event.preventDefault();
-      dialog.focus();
-      return;
-    }
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
     }
   };
 
@@ -113,42 +117,30 @@ export function SettingsModal({
   };
 
   return (
-    <div
-      className="settings-modal-backdrop"
-      role="presentation"
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
+    <section
+      className="settings-page"
+      role="region"
+      aria-labelledby="settings-page-title"
+      onKeyDown={handleKeyDown}
     >
-      <section
-        ref={dialogRef}
-        className="settings-modal-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="settings-modal-title"
-        tabIndex={-1}
-        onKeyDown={handleKeyDown}
-      >
-        <header className="settings-modal-header">
-          <div>
-            <div className="settings-modal-eyebrow">Preferences</div>
-            <h2 id="settings-modal-title">Settings</h2>
-          </div>
-          <button
-            ref={closeButtonRef}
-            type="button"
-            className="icon-btn"
-            onClick={onClose}
-            aria-label="Tutup Pengaturan"
-            title="Tutup Pengaturan"
-          >
-            <X size={18} />
-          </button>
-        </header>
+      <header className="settings-page-header">
+        <h1 className="settings-page-tab-title" id="settings-page-title">Settings</h1>
+        <button
+          ref={closeButtonRef}
+          type="button"
+          className="icon-btn"
+          onClick={onClose}
+          aria-label="Tutup Settings"
+          title="Tutup Settings"
+        >
+          <X size={18} />
+        </button>
+      </header>
 
-        <div className="settings-modal-content">
-          <section className="settings-modal-section">
-            <h3>Tampilan dan Penyimpanan</h3>
+      <div className="settings-page-layout">
+        <div className="settings-page-content">
+          <section className="settings-modal-section" id="settings-section-appearance">
+            <h3>Tampilan &amp; Penyimpanan</h3>
             <label className="settings-modal-field">
               <span>Tema warna</span>
               <select
@@ -194,7 +186,7 @@ export function SettingsModal({
             </p>
           </section>
 
-          <section className="settings-modal-section">
+          <section className="settings-modal-section" id="settings-section-editor">
             <h3>Editor</h3>
             <label className="settings-modal-field">
               <span>Ukuran font (13–28 px)</span>
@@ -309,6 +301,33 @@ export function SettingsModal({
             </label>
           </section>
 
+          <section className="settings-modal-section" id="settings-section-lsp">
+            <div className="settings-lsp-heading">
+              <h3>Status Server LSP</h3>
+              <button type="button" className="icon-btn" onClick={() => void refreshLspServers()} disabled={lspLoading} aria-label="Muat ulang status server LSP" title="Muat ulang status server LSP">
+                {lspLoading ? <LoaderCircle size={16} /> : <RefreshCw size={16} />}
+              </button>
+            </div>
+            <p className="settings-modal-help">Pemeriksaan hanya mencari executable di PATH; server tidak dijalankan.</p>
+            {lspError ? <p className="settings-lsp-error" role="status">{lspError}</p> : null}
+            {lspLoading && lspServers.length === 0 ? <p className="settings-modal-help">Memeriksa server…</p> : null}
+            <ul className="settings-lsp-list" aria-label="Ketersediaan server LSP">
+              {lspServers.map((server) => (
+                <li key={server.language}>
+                  <span>{server.language}</span>
+                  <span className={server.available ? 'settings-lsp-available' : 'settings-lsp-missing'}>
+                    {server.available ? `${server.serverName} · ${[
+                      server.capabilities.diagnostics && 'diagnostik',
+                      server.capabilities.completion && 'completion',
+                      server.capabilities.hover && 'hover',
+                      server.capabilities.definition && 'definisi',
+                    ].filter(Boolean).join(', ')}` : 'Tidak ditemukan'}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </section>
+
           <section className="settings-modal-section">
             <h3>Terminal</h3>
             <label className="settings-modal-field">
@@ -373,26 +392,26 @@ export function SettingsModal({
             File konfigurasi: <code>~/.config/io.studiohook.ide/settings.json</code>
           </p>
         </div>
+      </div>
 
-        <footer className="settings-modal-footer">
-          <div className="settings-modal-feedback" aria-live="polite">
-            {errorMessage ? (
-              <span className="settings-error" role="alert">
-                {errorMessage}
-              </span>
-            ) : statusMessage ? (
-              <span>{statusMessage}</span>
-            ) : null}
-          </div>
-          <button
-            type="button"
-            className="primary-action-btn settings-save-button"
-            onClick={() => void handleSave()}
-          >
-            Simpan Pengaturan
-          </button>
-        </footer>
-      </section>
-    </div>
+      <footer className="settings-modal-footer">
+        <div className="settings-modal-feedback" aria-live="polite">
+          {errorMessage ? (
+            <span className="settings-error" role="alert">
+              {errorMessage}
+            </span>
+          ) : statusMessage ? (
+            <span>{statusMessage}</span>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          className="primary-action-btn settings-save-button"
+          onClick={() => void handleSave()}
+        >
+          Simpan Pengaturan
+        </button>
+      </footer>
+    </section>
   );
 }

@@ -153,6 +153,18 @@ export interface LspServerCapabilities {
   definition: boolean;
 }
 
+export interface LspServerAvailability {
+  language: string;
+  available: boolean;
+  serverName: string | null;
+  capabilities: LspServerCapabilities;
+}
+
+export async function listLspServers(): Promise<LspServerAvailability[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<LspServerAvailability[]>('lsp_list_servers');
+}
+
 export interface LspDiagnosticItem {
   filePath: string;
   severity: 'error' | 'warning' | 'info' | 'hint';

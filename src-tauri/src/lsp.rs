@@ -4,6 +4,8 @@ use crate::workspace::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::env;
+use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -136,6 +138,132 @@ impl LspServerKind {
             }],
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LspLanguageEntry {
+    name: &'static str,
+    kind: LspServerKind,
+}
+
+const LSP_LANGUAGES: &[LspLanguageEntry] = &[
+    LspLanguageEntry {
+        name: "Rust",
+        kind: LspServerKind::Rust,
+    },
+    LspLanguageEntry {
+        name: "TypeScript / JavaScript",
+        kind: LspServerKind::TypeScript,
+    },
+    LspLanguageEntry {
+        name: "Python",
+        kind: LspServerKind::Python,
+    },
+    LspLanguageEntry {
+        name: "Go",
+        kind: LspServerKind::Go,
+    },
+    LspLanguageEntry {
+        name: "C / C++",
+        kind: LspServerKind::CCpp,
+    },
+    LspLanguageEntry {
+        name: "HTML",
+        kind: LspServerKind::Html,
+    },
+    LspLanguageEntry {
+        name: "CSS",
+        kind: LspServerKind::Css,
+    },
+    LspLanguageEntry {
+        name: "JSON",
+        kind: LspServerKind::Json,
+    },
+    LspLanguageEntry {
+        name: "YAML",
+        kind: LspServerKind::Yaml,
+    },
+    LspLanguageEntry {
+        name: "TOML",
+        kind: LspServerKind::Toml,
+    },
+    LspLanguageEntry {
+        name: "Shell",
+        kind: LspServerKind::Bash,
+    },
+    LspLanguageEntry {
+        name: "Lua",
+        kind: LspServerKind::Lua,
+    },
+    LspLanguageEntry {
+        name: "Zig",
+        kind: LspServerKind::Zig,
+    },
+];
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LspServerAvailability {
+    pub language: String,
+    pub available: bool,
+    pub server_name: Option<String>,
+    pub capabilities: LspServerCapabilities,
+}
+
+fn executable_on_path(name: &str, paths: &[PathBuf]) -> bool {
+    paths.iter().any(|directory| {
+        let candidate = directory.join(name);
+        let Ok(metadata) = fs::metadata(candidate) else {
+            return false;
+        };
+        if !metadata.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    })
+}
+
+#[tauri::command]
+pub fn lsp_list_servers() -> Result<Vec<LspServerAvailability>, CommandError> {
+    let path = env::var_os("PATH").ok_or_else(|| {
+        CommandError::new(
+            "LSP_ENV_ERROR",
+            "PATH sistem tidak tersedia; status server tidak dapat diperiksa.",
+        )
+    })?;
+    let paths: Vec<PathBuf> = env::split_paths(&path).collect();
+    if paths.is_empty() {
+        return Err(CommandError::new(
+            "LSP_ENV_ERROR",
+            "Daftar lokasi executable kosong; status server tidak dapat diperiksa.",
+        ));
+    }
+    Ok(LSP_LANGUAGES
+        .iter()
+        .map(|language| {
+            let found = language
+                .kind
+                .candidates()
+                .iter()
+                .find(|candidate| executable_on_path(candidate.name, &paths));
+            LspServerAvailability {
+                language: language.name.to_string(),
+                available: found.is_some(),
+                server_name: found.map(|candidate| candidate.name.to_string()),
+                capabilities: found.map_or_else(LspServerCapabilities::none, |candidate| {
+                    candidate.capabilities
+                }),
+            }
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -1060,9 +1188,10 @@ fn percent_decode_path(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &input[i + 1..i + 3];
-            if let Ok(val) = u8::from_str_radix(hex, 16) {
-                out.push(val);
+            let high = (bytes[i + 1] as char).to_digit(16);
+            let low = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                out.push(((high << 4) | low) as u8);
                 i += 3;
                 continue;
             }
@@ -1082,7 +1211,24 @@ pub async fn lsp_did_open(
 ) -> Result<LspStartStatus, CommandError> {
     let workspace_root = get_locked_workspace_root(&state)?;
     let rel_path = validate_relative_subpath(&file_path)?;
-    let normalized_rel = rel_path.to_string_lossy().replace('\\', "/");
+    let canonical_root = workspace_root
+        .canonicalize()
+        .map_err(|_| CommandError::new("INVALID_PATH", "Workspace tidak dapat diakses."))?;
+    let canonical_target = canonical_root
+        .join(&rel_path)
+        .canonicalize()
+        .map_err(|_| CommandError::new("INVALID_PATH", "Berkas workspace tidak dapat diakses."))?;
+    if !canonical_target.starts_with(&canonical_root) || !canonical_target.is_file() {
+        return Err(CommandError::new(
+            "ACCESS_DENIED",
+            "Berkas berada di luar workspace atau bukan berkas valid.",
+        ));
+    }
+    let normalized_rel = canonical_target
+        .strip_prefix(&canonical_root)
+        .map_err(|_| CommandError::new("ACCESS_DENIED", "Berkas berada di luar workspace."))?
+        .to_string_lossy()
+        .replace('\\', "/");
 
     let Some((kind, language_id)) = detect_lsp_target(&normalized_rel) else {
         return Ok(LspStartStatus {
@@ -1093,15 +1239,14 @@ pub async fn lsp_did_open(
         });
     };
 
-    let full_path = workspace_root.join(&rel_path);
-    let doc_uri = path_to_file_uri(&full_path);
+    let doc_uri = path_to_file_uri(&canonical_target);
 
     let mut manager = state
         .lsp
         .lock()
         .map_err(|_| CommandError::new("STATE_LOCK_ERROR", "Gagal mengakses state klien LSP."))?;
 
-    let status = manager.ensure_server(&app, &workspace_root, kind)?;
+    let status = manager.ensure_server(&app, &canonical_root, kind)?;
     if !status.available {
         return Ok(status);
     }

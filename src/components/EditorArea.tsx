@@ -11,7 +11,7 @@ import {
 } from '@codemirror/autocomplete';
 import { css } from '@codemirror/lang-css';
 import { javascript } from '@codemirror/lang-javascript';
-import { json } from '@codemirror/lang-json';
+import { json, jsonParseLinter } from '@codemirror/lang-json';
 import { markdown } from '@codemirror/lang-markdown';
 import { rust } from '@codemirror/lang-rust';
 import {
@@ -21,10 +21,11 @@ import {
   LanguageDescription,
   StreamLanguage,
   syntaxHighlighting,
+  syntaxTree,
   unfoldAll,
 } from '@codemirror/language';
 import { languages } from '@codemirror/language-data';
-import { Diagnostic, lintGutter, setDiagnostics } from '@codemirror/lint';
+import { Diagnostic, forceLinting, lintGutter, linter } from '@codemirror/lint';
 import {
   ChangeSpec,
   Compartment,
@@ -49,7 +50,7 @@ import {
 import { tags } from '@lezer/highlight';
 import { basicSetup } from 'codemirror';
 import { closeSearchPanel, findNext, findPrevious, getSearchQuery, openSearchPanel, replaceAll, replaceNext, searchKeymap } from '@codemirror/search';
-import { Braces, ChevronRight, Columns2, FolderOpen, Pin, Save, X } from 'lucide-react';
+import { Braces, ChevronRight, FolderOpen, Pin, Save, X } from 'lucide-react';
 import studiohookLogo from '../assets/studiohook-logo.svg';
 import MetallicPaint from './MetallicPaint';
 import {
@@ -69,6 +70,8 @@ import { GruvboxFileIcon } from './GruvboxFileIcon';
 import { ExternalDiffModal } from './ExternalDiffModal';
 import { SaveMode } from './SideBar';
 import { ThemePreference } from './TitleBar';
+import { CompletionDatum, getEmmetCompletions, getLanguageCompletions, getMarkupAttributeCompletions, normalizeSnippetTemplate } from '../lib/completionData';
+import { autoRenameTag } from '../lib/autoRenameTag';
 
 export interface OpenDocumentTab {
   path: string;
@@ -106,7 +109,6 @@ interface EditorAreaProps {
   splitOrientation: 'horizontal' | 'vertical' | null;
   activePaneId: 'primary' | 'secondary';
   secondaryTabPath: string | null;
-  onSetSplitOrientation: (value: 'horizontal' | 'vertical' | null) => void;
   onSetActivePaneId: (value: 'primary' | 'secondary') => void;
   onSetSecondaryTabPath: (value: string | null) => void;
   workspacePath: string | null;
@@ -178,16 +180,6 @@ interface ResolvedLanguageExtension {
   extension: Extension;
   pendingDescription: LanguageDescription | null;
 }
-
-const MINIMAP_COLORS = [
-  '#fb4934',
-  '#b8bb26',
-  '#fabd2f',
-  '#83a598',
-  '#d3869b',
-  '#a89984',
-  '#fe8019',
-];
 
 const UTF8_ENCODER = new TextEncoder();
 const setLspHoverTooltipEffect = StateEffect.define<Tooltip | null>();
@@ -281,223 +273,69 @@ const envLanguage = StreamLanguage.define({
   },
 });
 
-interface MarkupTagToken {
-  from: number;
-  to: number;
-  name: string;
-  closing: boolean;
-  selfClosing: boolean;
-}
-
 const voidHtmlTags = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
   'param', 'source', 'track', 'wbr',
 ]);
+
+function autoCloseMarkupTags(fileName: string): Extension {
+  if (!isMarkupFileName(fileName)) return [];
+  const isHtml = /\.(?:html?|xhtml|svg)$/i.test(fileName);
+  return EditorView.inputHandler.of((view, from, to, text) => {
+    if (view.composing || from !== to || text !== '>') return false;
+    const base = view.state.update({ changes: { from, to, insert: text }, userEvent: 'input.type' });
+    const head = base.state.selection.main.head;
+    const before = base.state.doc.sliceString(0, head);
+    const opening = /<([A-Za-z][\w:.-]*)\b([^<>]*)>$/.exec(before);
+    if (!opening) return false;
+    const isJsxLike = /\.(?:jsx|tsx)$/i.test(fileName);
+    const openingStart = opening.index ?? 0;
+    if (isJsxLike && openingStart > 0 && /[\w$)\]]/.test(before[openingStart - 1])) return false;
+    const name = opening[1];
+    const tail = opening[2];
+    if (/\/\s*$/.test(tail) || (isHtml && voidHtmlTags.has(name.toLowerCase()))) return false;
+    const after = base.state.doc.sliceString(head);
+    if (after.toLowerCase().startsWith(`</${name.toLowerCase()}>`)) return false;
+    view.dispatch([
+      base,
+      base.state.update({
+        changes: { from: head, to: head, insert: `</${name}>` },
+        selection: { anchor: head },
+        userEvent: 'input.complete',
+      }),
+    ]);
+    return true;
+  });
+}
 
 function isMarkupFileName(fileName: string): boolean {
   const name = fileName.toLowerCase();
   return /\.(?:html?|xhtml|xml|svg|jsx|tsx)$/.test(name);
 }
 
-function scanMarkupTags(text: string, isHtml: boolean): MarkupTagToken[] {
-  const tokens: MarkupTagToken[] = [];
-  let index = 0;
-  while (index < text.length) {
-    if (text.startsWith('<!--', index)) {
-      const end = text.indexOf('-->', index + 4);
-      index = end < 0 ? text.length : end + 3;
-      continue;
-    }
-    if (text.startsWith('<![CDATA[', index)) {
-      const end = text.indexOf(']]>', index + 9);
-      index = end < 0 ? text.length : end + 3;
-      continue;
-    }
-    if (text.startsWith('<?', index) || text.startsWith('<!', index)) {
-      const end = text.indexOf('>', index + 2);
-      index = end < 0 ? text.length : end + 1;
-      continue;
-    }
-    if (!isHtml && text.startsWith('/*', index)) {
-      const end = text.indexOf('*/', index + 2);
-      index = end < 0 ? text.length : end + 2;
-      continue;
-    }
-    if (!isHtml && text.startsWith('//', index)) {
-      const end = text.indexOf('\n', index + 2);
-      index = end < 0 ? text.length : end + 1;
-      continue;
-    }
-    const current = text[index];
-    if (!isHtml && (current === '"' || current === "'" || current === '`')) {
-      const quote = current;
-      index += 1;
-      let escaped = false;
-      while (index < text.length) {
-        const character = text[index++];
-        if (escaped) escaped = false;
-        else if (character === '\\') escaped = true;
-        else if (character === quote) break;
-      }
-      continue;
-    }
-    if (current !== '<') {
-      index += 1;
-      continue;
-    }
-
-    let cursor = index + 1;
-    const closing = text[cursor] === '/';
-    if (closing) cursor += 1;
-    const nameFrom = cursor;
-    if (!/[A-Za-z_$]/.test(text[cursor] ?? '')) {
-      index += 1;
-      continue;
-    }
-    cursor += 1;
-    while (/[A-Za-z0-9_$:.-]/.test(text[cursor] ?? '')) cursor += 1;
-    const nameTo = cursor;
-    const name = text.slice(nameFrom, nameTo);
-
-    let quote: string | null = null;
-    let braceDepth = 0;
-    while (cursor < text.length) {
-      const character = text[cursor];
-      if (quote) {
-        if (character === '\\') cursor += 2;
-        else {
-          if (character === quote) quote = null;
-          cursor += 1;
-        }
-        continue;
-      }
-      if (character === '"' || character === "'") {
-        quote = character;
-        cursor += 1;
-      } else if (!isHtml && character === '{') {
-        braceDepth += 1;
-        cursor += 1;
-      } else if (!isHtml && character === '}' && braceDepth > 0) {
-        braceDepth -= 1;
-        cursor += 1;
-      } else if (character === '>' && braceDepth === 0) {
-        break;
-      } else {
-        cursor += 1;
-      }
-    }
-    if (cursor >= text.length) {
-      index += 1;
-      continue;
-    }
-    let beforeEnd = cursor - 1;
-    while (beforeEnd > nameTo && /\s/.test(text[beforeEnd])) beforeEnd -= 1;
-    tokens.push({
-      from: nameFrom,
-      to: nameTo,
-      name,
-      closing,
-      selfClosing: !closing && text[beforeEnd] === '/',
-    });
-    index = cursor + 1;
-    if (isHtml && !closing && (name.toLowerCase() === 'script' || name.toLowerCase() === 'style')) {
-      const lowerText = text.toLowerCase();
-      const closingStart = lowerText.indexOf(`</${name.toLowerCase()}`, index);
-      if (closingStart >= 0) index = closingStart;
-      else index = text.length;
-    }
-  }
-  return tokens;
+function isMarkupTagNamePosition(state: EditorState, position: number): boolean {
+  const line = state.doc.lineAt(position);
+  const beforeCursor = line.text.slice(0, position - line.from);
+  const openTagStart = beforeCursor.lastIndexOf('<');
+  if (openTagStart < 0 || openTagStart < beforeCursor.lastIndexOf('>')) return false;
+  return /^\/?[A-Za-z0-9:_-]*$/.test(beforeCursor.slice(openTagStart + 1));
 }
 
-function findMarkupTagPair(tokens: MarkupTagToken[], isHtml: boolean): Map<number, number> {
-  const pairs = new Map<number, number>();
-  const stack: number[] = [];
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (!token.closing) {
-      if (!token.selfClosing && !(isHtml && voidHtmlTags.has(token.name.toLowerCase()))) {
-        stack.push(index);
-      }
-      continue;
-    }
-    const openingIndex = stack[stack.length - 1];
-    if (openingIndex === undefined || tokens[openingIndex].name !== token.name) {
-      stack.length = 0;
-      continue;
-    }
-    stack.pop();
-    pairs.set(openingIndex, index);
-    pairs.set(index, openingIndex);
-  }
-  return pairs;
+function getMarkupTagAtPosition(state: EditorState, position: number): string | null {
+  const line = state.doc.lineAt(position);
+  const beforeCursor = line.text.slice(0, position - line.from);
+  const openTagStart = beforeCursor.lastIndexOf('<');
+  if (openTagStart < 0 || openTagStart < beforeCursor.lastIndexOf('>')) return null;
+  const content = beforeCursor.slice(openTagStart + 1);
+  const match = /^([A-Za-z][\w:.-]*)(?:\s+[^<>]*)?$/.exec(content);
+  if (!match) return null;
+  const attributes = content.slice(match[1].length);
+  const quoteCount = (attributes.match(/["']/g) ?? []).length;
+  return quoteCount % 2 === 0 ? match[1] : null;
 }
 
-function autoRenameTagExtension(fileName: string): Extension {
-  if (!isMarkupFileName(fileName)) return [];
-  const isHtml = /\.(?:html?|xhtml|xml|svg)$/.test(fileName.toLowerCase());
-  return ViewPlugin.fromClass(class {
-    private applyingRename = false;
-
-    constructor(private view: EditorView) {}
-
-    update(update: ViewUpdate) {
-      if (!update.docChanged || this.applyingRename) return;
-      const docChanges: Array<{ from: number; to: number; newFrom: number; newTo: number }> = [];
-      update.changes.iterChanges((from, to, newFrom, newTo) => {
-        docChanges.push({ from, to, newFrom, newTo });
-      });
-      if (docChanges.length !== 1) return;
-      const change = docChanges[0];
-      const oldText = update.startState.doc.toString();
-      const oldTags = scanMarkupTags(oldText, isHtml);
-      const editedIndex = oldTags.findIndex((tag) => {
-        if (change.from < tag.from || change.to > tag.to) return false;
-        return change.from === change.to
-          ? change.from >= tag.from && change.from <= tag.to
-          : change.from < tag.to && change.to > tag.from;
-      });
-      if (editedIndex < 0) return;
-      const edited = oldTags[editedIndex];
-      const pairs = findMarkupTagPair(oldTags, isHtml);
-      const pairedIndex = pairs.get(editedIndex);
-      if (pairedIndex === undefined) return;
-      const paired = oldTags[pairedIndex];
-      if (paired.name !== edited.name) return;
-
-      const newText = update.state.doc.toString();
-      const newTags = scanMarkupTags(newText, isHtml);
-      const newFrom = update.changes.mapPos(edited.from, -1);
-      const newTo = update.changes.mapPos(edited.to, 1);
-      const renamed = newTags.find((tag) => tag.from === newFrom && tag.to === newTo);
-      if (!renamed || !/^[A-Za-z_$][A-Za-z0-9_$:.-]*$/.test(renamed.name)) return;
-      if (renamed.name === edited.name) return;
-
-      const pairedFrom = update.changes.mapPos(paired.from, -1);
-      const pairedTo = update.changes.mapPos(paired.to, 1);
-      if (update.state.doc.sliceString(pairedFrom, pairedTo) !== paired.name) return;
-      const expectedState = update.state;
-      queueMicrotask(() => {
-        if (!this.alive || this.view.state !== expectedState) return;
-        if (this.view.state.doc.sliceString(pairedFrom, pairedTo) !== paired.name) return;
-        this.applyingRename = true;
-        try {
-          this.view.dispatch({
-            changes: { from: pairedFrom, to: pairedTo, insert: renamed.name },
-            userEvent: 'input.rename-tag',
-          });
-        } finally {
-          this.applyingRename = false;
-        }
-      });
-    }
-
-    destroy() {
-      this.alive = false;
-    }
-
-    private alive = true;
-  });
+function supportsAutoRenameTag(fileName: string): boolean {
+  return /\.(?:html?|xhtml|xml|svg)$/i.test(fileName);
 }
 
 function isInsideNonHtmlBlock(docTextBefore: string): boolean {
@@ -838,7 +676,8 @@ function getEditorSettingsExtension(
     EditorState.tabSize.of(settings.tabSize),
     indentUnit.of(' '.repeat(settings.tabSize)),
     settings.wordWrap ? EditorView.lineWrapping : [],
-    settings.autoRenameTag ? autoRenameTagExtension(fileName) : [],
+    autoCloseMarkupTags(fileName),
+    settings.autoRenameTag && supportsAutoRenameTag(fileName) ? autoRenameTag() : [],
     EditorView.theme({
       '&': {
         fontFamily,
@@ -913,7 +752,191 @@ function lspCompletionFailureMessage(error: unknown): string {
   return 'Permintaan auto-completion gagal pada server bahasa.';
 }
 
+function EditorMinimap({
+  view,
+  activePath,
+  diagnostics,
+  refreshRef,
+}: {
+  view: EditorView | null;
+  activePath: string | null;
+  diagnostics: LspDiagnosticItem[];
+  refreshRef: { current: (() => void) | null };
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !view) return;
+    const scroller = view.scrollDOM;
+    let frameId: number | null = null;
+    let dragPointerId: number | null = null;
+    let dragOffset = 0;
+
+    const draw = () => {
+      frameId = null;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const pixelWidth = Math.round(rect.width * dpr);
+      const pixelHeight = Math.round(rect.height * dpr);
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+      }
+      const context = canvas.getContext('2d');
+      if (!context) return;
+      context.setTransform(dpr, 0, 0, dpr, 0, 0);
+      context.clearRect(0, 0, rect.width, rect.height);
+
+      const styles = getComputedStyle(canvas);
+      const muted = styles.getPropertyValue('--gb-fg-muted').trim();
+      const green = styles.getPropertyValue('--gb-green').trim();
+      const yellow = styles.getPropertyValue('--gb-yellow').trim();
+      const blue = styles.getPropertyValue('--gb-blue').trim();
+      const orange = styles.getPropertyValue('--rh-orange').trim();
+      const doc = view.state.doc;
+      const lineCount = doc.lines;
+      const rowHeight = 3.8;
+      const fontSize = 4.2;
+      const maxWidth = Math.max(1, rect.width - 8);
+      const scrollRange = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const contentHeight = lineCount * rowHeight;
+      const contentOverflow = Math.max(0, contentHeight - rect.height);
+      const contentOffset = scrollRange > 0
+        ? (scroller.scrollTop / scrollRange) * contentOverflow
+        : 0;
+      const firstVisibleLine = Math.max(1, Math.floor(contentOffset / rowHeight) + 1);
+      const lastVisibleLine = Math.min(
+        lineCount,
+        Math.ceil((contentOffset + rect.height) / rowHeight) + 1,
+      );
+
+      context.font = `${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      context.textBaseline = 'top';
+      for (let lineNumber = firstVisibleLine; lineNumber <= lastVisibleLine; lineNumber += 1) {
+        const text = doc.line(lineNumber).text.trim();
+        if (!text) continue;
+        const y = (lineNumber - 1) * rowHeight - contentOffset;
+        if (y < -rowHeight || y > rect.height) continue;
+        const maxCharacters = Math.max(1, Math.floor(maxWidth / (fontSize * 0.62)));
+        const preview = text.slice(0, maxCharacters);
+        const isComment = /^(\/\/|#|\/\*|<!--)/.test(text);
+        const color = isComment
+          ? muted
+          : /["'`]/.test(text)
+            ? green
+            : /\b(const|let|var|function|return|class|def|fn|pub|if|else|for|while|import|export|async|await)\b/.test(text)
+              ? orange || yellow
+              : /[{}()[\];]/.test(text)
+                ? blue
+                : yellow;
+        context.globalAlpha = isComment ? 0.55 : 0.82;
+        context.fillStyle = color || muted;
+        context.fillText(preview, 4, y, maxWidth);
+      }
+      context.globalAlpha = 1;
+
+      const minUsefulScrollRange = Math.max(24, scroller.clientHeight * 0.1);
+      const viewportRatio = scroller.clientHeight / Math.max(1, scroller.scrollHeight);
+      if (scrollRange > minUsefulScrollRange && viewportRatio < 0.9) {
+        const viewportHeight = Math.max(14, Math.min(rect.height, (scroller.clientHeight / Math.max(1, scroller.scrollHeight)) * rect.height));
+        const viewportTop = (scroller.scrollTop / scrollRange) * Math.max(0, rect.height - viewportHeight);
+        context.fillStyle = styles.getPropertyValue('--gb-fg-bright').trim() || muted;
+        context.globalAlpha = 0.12;
+        context.fillRect(0, viewportTop, rect.width, viewportHeight);
+        context.globalAlpha = 0.58;
+        context.strokeStyle = orange || yellow;
+        context.lineWidth = 1;
+        context.strokeRect(0.5, viewportTop + 0.5, Math.max(0, rect.width - 1), Math.max(0, viewportHeight - 1));
+      }
+
+      for (const diagnostic of diagnostics) {
+        if (diagnostic.severity !== 'error' && diagnostic.severity !== 'warning') continue;
+        const y = (diagnostic.startLine - 1) * rowHeight - contentOffset;
+        if (y < 0 || y >= rect.height) continue;
+        context.globalAlpha = 1;
+        context.fillStyle = diagnostic.severity === 'error'
+          ? styles.getPropertyValue('--gb-red').trim() || orange
+          : yellow;
+        context.fillRect(0, Math.floor(y), 3, 2);
+      }
+      context.globalAlpha = 1;
+    };
+
+    const scheduleDraw = () => {
+      if (frameId === null) frameId = window.requestAnimationFrame(draw);
+    };
+    const setScrollAt = (clientY: number) => {
+      const rect = canvas.getBoundingClientRect();
+      const scrollRange = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      if (rect.height <= 0 || scrollRange <= Math.max(24, scroller.clientHeight * 0.1)) return;
+      const viewportHeight = Math.max(14, (scroller.clientHeight / Math.max(1, scroller.scrollHeight)) * rect.height);
+      const usableHeight = Math.max(1, rect.height - viewportHeight);
+      const trackPosition = Math.max(0, Math.min(usableHeight, clientY - rect.top - dragOffset));
+      scroller.scrollTop = (trackPosition / usableHeight) * scrollRange;
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.button !== 0) return;
+      if (scroller.scrollHeight - scroller.clientHeight <= Math.max(24, scroller.clientHeight * 0.1)) return;
+      event.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const viewportHeight = Math.max(14, Math.min(rect.height, (scroller.clientHeight / Math.max(1, scroller.scrollHeight)) * rect.height));
+      const scrollRange = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const viewportTop = scrollRange > 0
+        ? (scroller.scrollTop / scrollRange) * Math.max(0, rect.height - viewportHeight)
+        : 0;
+      const pointerY = event.clientY - rect.top;
+      dragOffset = pointerY >= viewportTop && pointerY <= viewportTop + viewportHeight
+        ? pointerY - viewportTop
+        : viewportHeight / 2;
+      dragPointerId = event.pointerId;
+      canvas.setPointerCapture(event.pointerId);
+      setScrollAt(event.clientY);
+      scheduleDraw();
+    };
+    const handlePointerMove = (event: PointerEvent) => {
+      if (dragPointerId !== event.pointerId) return;
+      setScrollAt(event.clientY);
+      scheduleDraw();
+    };
+    const handlePointerEnd = (event: PointerEvent) => {
+      if (dragPointerId !== event.pointerId) return;
+      dragPointerId = null;
+      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+    };
+
+    refreshRef.current = scheduleDraw;
+    scroller.addEventListener('scroll', scheduleDraw, { passive: true });
+    canvas.addEventListener('pointerdown', handlePointerDown);
+    canvas.addEventListener('pointermove', handlePointerMove);
+    canvas.addEventListener('pointerup', handlePointerEnd);
+    canvas.addEventListener('pointercancel', handlePointerEnd);
+    const observer = new ResizeObserver(scheduleDraw);
+    observer.observe(canvas);
+    window.addEventListener('resize', scheduleDraw);
+    scheduleDraw();
+
+    return () => {
+      refreshRef.current = null;
+      scroller.removeEventListener('scroll', scheduleDraw);
+      canvas.removeEventListener('pointerdown', handlePointerDown);
+      canvas.removeEventListener('pointermove', handlePointerMove);
+      canvas.removeEventListener('pointerup', handlePointerEnd);
+      canvas.removeEventListener('pointercancel', handlePointerEnd);
+      observer.disconnect();
+      window.removeEventListener('resize', scheduleDraw);
+      if (frameId !== null) window.cancelAnimationFrame(frameId);
+    };
+  }, [activePath, diagnostics, refreshRef, view]);
+
+  return <canvas ref={canvasRef} className="editor-minimap-canvas" aria-label="Minimap editor interaktif, klik atau seret untuk menggulir" />;
+}
+
 function EditorPane({
+  paneId,
+  splitOrientation,
+  activePaneId,
   workspacePath,
   tabs,
   pinnedTabPaths,
@@ -948,17 +971,24 @@ function EditorPane({
   onJumpToLocation,
   onShowDefinitionLocations,
   onOpenWorkspace,
-}: EditorAreaProps) {
+}: EditorAreaProps & { paneId: 'primary' | 'secondary' }) {
   const [currentLine, setCurrentLine] = useState(1);
-  const [minimapLines, setMinimapLines] = useState<string[]>([]);
+  const [minimapView, setMinimapView] = useState<EditorView | null>(null);
   const [contextMenu, setContextMenu] = useState<EditorContextMenuState | null>(null);
+  const isFocusedPane = !splitOrientation || activePaneId === paneId;
 
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const tabDragRef = useRef<{ pointerId: number; startX: number; startScrollLeft: number; dragged: boolean } | null>(null);
+  const suppressTabClickRef = useRef(false);
+  const [isDraggingTabs, setIsDraggingTabs] = useState(false);
   const lspStatusesRef = useRef(lspStatusesByPath);
+  const diagnosticsRef = useRef(diagnostics);
   const onLspRequestErrorRef = useRef(onLspRequestError);
   lspStatusesRef.current = lspStatusesByPath;
+  diagnosticsRef.current = diagnostics;
   onLspRequestErrorRef.current = onLspRequestError;
   const viewRef = useRef<EditorView | null>(null);
+  const minimapRefreshRef = useRef<(() => void) | null>(null);
   const lastExternalDiffPathRef = useRef<string | null>(null);
   const languageCompartmentRef = useRef(new Compartment());
   const themeCompartmentRef = useRef(new Compartment());
@@ -1083,24 +1113,84 @@ function EditorPane({
       context: CompletionContext,
     ): CompletionResult | null => {
       const path = activePathRef.current;
-      if (!path || !isHtmlFilePath(path)) return null;
+      if (!path) return null;
+      if (isMarkupFileName(path) && isMarkupTagNamePosition(context.state, context.pos)) {
+        return null;
+      }
 
       const match = matchHtmlBoilerplateTrigger(context.state.doc, context.pos);
-      if (!match) return null;
-
-      return {
-        from: match.from,
-        options: [
-          snippetCompletion(HTML5_BOILERPLATE_TEMPLATE, {
+      if (match && isHtmlFilePath(path)) {
+        return {
+          from: match.from,
+          options: [snippetCompletion(normalizeSnippetTemplate(HTML5_BOILERPLATE_TEMPLATE), {
             label: match.text,
             detail: 'Emmet Abbreviation',
             info: createHtmlBoilerplateInfoDom,
             type: 'snippet',
             boost: 99,
-          }),
-        ],
-        validFor: /^(?:!|html:5)$/,
-      };
+          })],
+          validFor: /^(?:!|html:5)$/,
+        };
+      }
+      const emmetItems = getEmmetCompletions(path, getMarkupTagAtPosition(context.state, context.pos) ?? undefined);
+      if (!emmetItems.length) return null;
+      const word = context.matchBefore(/[!\w-]+/);
+      if (!word) return null;
+      const tagNamePosition = isMarkupTagNamePosition(context.state, word.from);
+      const options: Completion[] = emmetItems
+        .filter((item) => item.label.toLowerCase().startsWith(word.text.toLowerCase()))
+        .map((item) => {
+          if (tagNamePosition && item.type === 'class') {
+            return { ...item, apply: item.label, boost: 80 };
+          }
+          return item.apply
+            ? snippetCompletion(normalizeSnippetTemplate(item.apply), { label: item.label, type: item.type, detail: item.detail, boost: 80 })
+            : { ...item, boost: 80 };
+        });
+      if (isHtmlFilePath(path) && word.text === '!') {
+        options.unshift(snippetCompletion(normalizeSnippetTemplate(HTML5_BOILERPLATE_TEMPLATE), {
+          label: '!', detail: 'Emmet Abbreviation', info: createHtmlBoilerplateInfoDom, type: 'snippet', boost: 99,
+        }));
+      }
+      return options.length ? { from: word.from, options, validFor: /^[!\w-]*$/ } : null;
+    };
+
+    const localCompletionSource = (context: CompletionContext): CompletionResult | null => {
+      const path = activePathRef.current;
+      if (!path) return null;
+      if (isMarkupFileName(path) && isMarkupTagNamePosition(context.state, context.pos)) {
+        return null;
+      }
+      const markupTagName = isMarkupFileName(path)
+        ? getMarkupTagAtPosition(context.state, context.pos)
+        : null;
+      const languageItems = [
+        ...getLanguageCompletions(path),
+        ...(markupTagName ? getMarkupAttributeCompletions(markupTagName) : []),
+      ];
+      const word = context.matchBefore(/[\w$.-]+/);
+      if (!word || (!context.explicit && word.from === word.to)) return null;
+      const tagNamePosition = isMarkupTagNamePosition(context.state, word.from);
+      const document = context.state.doc.toString();
+      const documentWords = new Set(document.match(/[A-Za-z_$][\w$.-]{1,}/g) ?? []);
+      const prefix = word.text.toLowerCase();
+      const seen = new Set<string>();
+      const options: Completion[] = [];
+      const documentItems: CompletionDatum[] = [...documentWords].map((label) => ({ label, type: 'variable', detail: 'From Document' }));
+      for (const item of [...languageItems, ...documentItems]) {
+        const normalized = item.label.toLowerCase();
+        if (!normalized.startsWith(prefix) || item.label === word.text || seen.has(normalized)) continue;
+        seen.add(normalized);
+        if (tagNamePosition && item.type === 'class') {
+          options.push({ ...item, apply: item.label });
+        } else {
+          options.push(item.apply
+            ? snippetCompletion(normalizeSnippetTemplate(item.apply), { label: item.label, type: item.type, detail: item.detail })
+            : item);
+        }
+        if (options.length >= 120) break;
+      }
+      return options.length ? { from: word.from, options, validFor: /^[\w$.-]*$/ } : null;
     };
 
     const completionSource = async (
@@ -1108,6 +1198,9 @@ function EditorPane({
     ): Promise<CompletionResult | null> => {
       const path = activePathRef.current;
       if (!path) return null;
+      if (isMarkupFileName(path) && isMarkupTagNamePosition(context.state, context.pos)) {
+        return null;
+      }
       const serverStatus = lspStatusesRef.current[path];
       if (serverStatus && (!serverStatus.available || !serverStatus.capabilities.completion)) {
         return null;
@@ -1128,13 +1221,18 @@ function EditorPane({
         const items = await lspCompletion(path, line, column);
         if (activePathRef.current !== path || items.length === 0) return null;
 
-        const options: Completion[] = items.map((item) => ({
-          label: item.label,
-          type: item.kind,
-          detail: item.detail,
-          info: item.documentation,
-          apply: item.insertText ?? item.label,
-        }));
+        const options: Completion[] = items.map((item) => {
+          const insertText = item.insertText ?? item.label;
+          const metadata = {
+            label: item.label,
+            type: item.kind,
+            detail: item.detail,
+            info: item.documentation,
+          };
+          return /(?:\$\d+|\$\{\d+(?::[^}]*)?\})/.test(insertText)
+            ? snippetCompletion(normalizeSnippetTemplate(insertText), metadata)
+            : { ...metadata, apply: insertText };
+        });
 
         return {
           from: word ? word.from : context.pos,
@@ -1151,11 +1249,11 @@ function EditorPane({
         ...searchKeymap,
         { key: 'Mod-f', run: openSearchPanel },
         { key: 'Mod-h', run(view) { openSearchPanel(view); view.dom.parentElement?.querySelector<HTMLInputElement>('.cm-search input[name="replace"]')?.focus(); return true; } },
-        { key: 'Enter', run: findNext, scope: 'editor search-panel' },
-        { key: 'Shift-Enter', run: findPrevious, scope: 'editor search-panel' },
+        { key: 'Enter', run: findNext, scope: 'search-panel' },
+        { key: 'Shift-Enter', run: findPrevious, scope: 'search-panel' },
         { key: 'Escape', run: closeSearchPanel, scope: 'editor search-panel' },
-        { key: 'Mod-Alt-Enter', run: replaceAll, scope: 'editor search-panel' },
-        { key: 'Mod-Enter', run: replaceNext, scope: 'editor search-panel' },
+        { key: 'Mod-Alt-Enter', run: replaceAll, scope: 'search-panel' },
+        { key: 'Mod-Enter', run: replaceNext, scope: 'search-panel' },
         {
           key: 'Tab',
           run(view) {
@@ -1171,7 +1269,7 @@ function EditorPane({
                   selection.head,
                 );
                 if (match) {
-                  snippet(HTML5_BOILERPLATE_TEMPLATE)(
+                  snippet(normalizeSnippetTemplate(HTML5_BOILERPLATE_TEMPLATE))(
                     view,
                     { label: match.text },
                     match.from,
@@ -1262,6 +1360,34 @@ function EditorPane({
       },
     });
 
+    const localLevelZeroLinter = linter((view) => {
+      const path = activePathRef.current;
+      if (!path) return [];
+      if (lspStatusesRef.current[path]?.available) {
+        return mapLspDiagnosticsToCodeMirror(view.state.doc, diagnosticsRef.current);
+      }
+      const name = path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+      if (name.endsWith('.json') || name.endsWith('.jsonc')) {
+        return jsonParseLinter()(view);
+      }
+      if (!/\.(?:html?|xhtml)$/.test(name)) return [];
+      const diagnostics: Diagnostic[] = [];
+      syntaxTree(view.state).iterate({
+        enter(node) {
+          if (node.name === 'MismatchedCloseTag') {
+            diagnostics.push({
+              from: node.from,
+              to: Math.max(node.from + 1, node.to),
+              severity: 'error',
+              message: 'Tag penutup tidak cocok',
+              source: 'StudioHook',
+            });
+          }
+        },
+      });
+      return diagnostics;
+    });
+
     return [
       ViewPlugin.fromClass(class {
         update(update: ViewUpdate) {
@@ -1289,10 +1415,13 @@ function EditorPane({
         }
       }),
       editorShortcutKeymap,
+      localLevelZeroLinter,
       lspHoverTooltipField,
       autocompletion({
-        override: [htmlEmmetCompletionSource, completionSource],
+        override: [htmlEmmetCompletionSource, completionSource, localCompletionSource],
         activateOnTyping: true,
+        maxRenderedOptions: 40,
+        closeOnBlur: true,
       }),
       lspHoverExtension,
       lspDefinitionClickExtension,
@@ -1310,7 +1439,7 @@ function EditorPane({
         const text = update.state.doc.toString();
         const baseline = savedContentsRef.current.get(path) ?? '';
         callbacksRef.current.onDirtyChange(path, text !== baseline);
-        setMinimapLines(text.split('\n').slice(0, 90));
+        minimapRefreshRef.current?.();
 
         const collectedEdits: TextEditDelta[] = [];
         update.changes.iterChanges((fromA, toA, _fromB, toB) => {
@@ -1398,7 +1527,7 @@ function EditorPane({
         view.setState(nextState);
         const lineInfo = nextState.doc.lineAt(nextState.selection.main.head);
         setCurrentLine(lineInfo.number);
-        setMinimapLines(tab.content.split('\n').slice(0, 90));
+        minimapRefreshRef.current?.();
       }
     }
   }, [activeTabPath, tabs]);
@@ -1444,10 +1573,12 @@ function EditorPane({
     });
 
     viewRef.current = view;
+    setMinimapView(view);
 
     return () => {
       view.destroy();
       viewRef.current = null;
+      setMinimapView(null);
     };
   }, [activeTab === null]);
 
@@ -1576,7 +1707,7 @@ function EditorPane({
     setCurrentLine(lineInfo.number);
     callbacksRef.current.onCursorChange(lineInfo.number, head - lineInfo.from + 1);
     emitSessionPositions();
-    setMinimapLines(view.state.doc.toString().split('\n').slice(0, 90));
+    minimapRefreshRef.current?.();
     view.focus();
 
     const requestId = ++languageLoadSeqRef.current;
@@ -1692,12 +1823,8 @@ function EditorPane({
   useEffect(() => {
     const view = viewRef.current;
     if (!view || !activeTab) return;
-    const cmDiagnostics = mapLspDiagnosticsToCodeMirror(
-      view.state.doc,
-      diagnostics,
-    );
-    view.dispatch(setDiagnostics(view.state, cmDiagnostics));
-  }, [activeTab?.path, diagnostics]);
+    forceLinting(view);
+  }, [activeTab?.path, diagnostics, lspStatusesByPath]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -1791,6 +1918,7 @@ function EditorPane({
   }, [editorSettings, activeTab]);
 
   useEffect(() => {
+    if (!isFocusedPane) return;
     const handleEditorKeyDown = (event: KeyboardEvent) => {
       if (
         event.ctrlKey &&
@@ -1834,7 +1962,7 @@ function EditorPane({
 
     window.addEventListener('keydown', handleEditorKeyDown);
     return () => window.removeEventListener('keydown', handleEditorKeyDown);
-  }, [activeTabPath]);
+  }, [activeTabPath, isFocusedPane]);
 
   const enclosingSymbols = useMemo(
     () => findEnclosingSymbolChain(symbols, currentLine),
@@ -1984,7 +2112,62 @@ function EditorPane({
   return (
     <main className="editor-area">
       <div className="editor-tabs">
-        <div className="editor-tabs-list" role="tablist" aria-label="Dokumen Terbuka">
+        <div
+          className={`editor-tabs-list${isDraggingTabs ? ' is-dragging' : ''}`}
+          role="tablist"
+          aria-label="Dokumen Terbuka"
+          onPointerDown={(event) => {
+            if (event.button !== 0 || (event.target as HTMLElement).closest('button')) return;
+            event.preventDefault();
+            tabDragRef.current = {
+              pointerId: event.pointerId,
+              startX: event.clientX,
+              startScrollLeft: event.currentTarget.scrollLeft,
+              dragged: false,
+            };
+            suppressTabClickRef.current = false;
+          }}
+          onPointerMove={(event) => {
+            const drag = tabDragRef.current;
+            if (!drag || drag.pointerId !== event.pointerId) return;
+            const distance = event.clientX - drag.startX;
+            if (!drag.dragged && Math.abs(distance) < 5) return;
+            if (!drag.dragged) {
+              drag.dragged = true;
+              suppressTabClickRef.current = true;
+              window.getSelection()?.removeAllRanges();
+              event.currentTarget.setPointerCapture(event.pointerId);
+              setIsDraggingTabs(true);
+            }
+            event.currentTarget.scrollLeft = drag.startScrollLeft - distance;
+          }}
+          onPointerUp={(event) => {
+            const drag = tabDragRef.current;
+            if (!drag || drag.pointerId !== event.pointerId) return;
+            if (drag.dragged && event.currentTarget.hasPointerCapture(event.pointerId)) {
+              event.currentTarget.releasePointerCapture(event.pointerId);
+            }
+            tabDragRef.current = null;
+            setIsDraggingTabs(false);
+          }}
+          onPointerCancel={(event) => {
+            if (tabDragRef.current?.pointerId !== event.pointerId) return;
+            tabDragRef.current = null;
+            suppressTabClickRef.current = false;
+            setIsDraggingTabs(false);
+          }}
+          onClickCapture={(event) => {
+            if (!suppressTabClickRef.current) return;
+            suppressTabClickRef.current = false;
+            event.preventDefault();
+            event.stopPropagation();
+          }}
+          onWheel={(event) => {
+            if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+            event.preventDefault();
+            event.currentTarget.scrollLeft += event.deltaY;
+          }}
+        >
           {tabs.map((tab) => {
             const isActive = tab.path === activeTab.path;
             return (
@@ -1993,7 +2176,9 @@ function EditorPane({
                 role="tab"
                 aria-selected={isActive}
                 tabIndex={0}
+                draggable={false}
                 className={`editor-tab ${isActive ? 'is-active' : ''}`}
+                onDragStart={(event) => event.preventDefault()}
                 onClick={() => onSelectTab(tab.path)}
                 onContextMenu={(event) => {
                   event.preventDefault();
@@ -2210,26 +2395,13 @@ function EditorPane({
       >
         <div ref={hostRef} className="cm-host" />
 
-        <div className="editor-minimap" aria-hidden="true">
-          <div className="minimap-viewport" />
-          {minimapLines.map((lineText, idx) => {
-            const trimmedLength = lineText.trim().length;
-            if (trimmedLength === 0) {
-              return <div key={idx} style={{ height: '2px' }} />;
-            }
-            const widthPercent = Math.min(100, Math.max(18, trimmedLength * 1.6));
-            const color = MINIMAP_COLORS[idx % MINIMAP_COLORS.length];
-            return (
-              <div
-                key={idx}
-                className="minimap-line"
-                style={{
-                  width: `${widthPercent}%`,
-                  backgroundColor: color,
-                }}
-              />
-            );
-          })}
+        <div className="editor-minimap">
+          <EditorMinimap
+            view={minimapView}
+            activePath={activeTab.path}
+            diagnostics={diagnostics.filter((item) => item.filePath === activeTab.path)}
+            refreshRef={minimapRefreshRef}
+          />
         </div>
       </div>
 
@@ -2450,21 +2622,6 @@ function EditorPane({
 }
 
 export function EditorArea(props: EditorAreaProps) {
-  const [splitMenuOpen, setSplitMenuOpen] = useState(false);
-  const splitMenuRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (!splitMenuOpen) return;
-    const outside = (event: MouseEvent) => { if (!splitMenuRef.current?.contains(event.target as Node)) setSplitMenuOpen(false); };
-    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') setSplitMenuOpen(false); };
-    document.addEventListener('mousedown', outside);
-    document.addEventListener('keydown', escape);
-    return () => { document.removeEventListener('mousedown', outside); document.removeEventListener('keydown', escape); };
-  }, [splitMenuOpen]);
-  const openSplit = (orientation: 'horizontal' | 'vertical') => {
-    props.onSetSplitOrientation(orientation);
-    const other = props.tabs.find((tab) => tab.path !== props.activeTabPath);
-    props.onSetSecondaryTabPath(other?.path ?? null);
-  };
   const orderedTabs = useMemo(
     () =>
       [...props.tabs].sort(
@@ -2476,7 +2633,7 @@ export function EditorArea(props: EditorAreaProps) {
   );
   const pane = (id: 'primary' | 'secondary', path: string | null) => (
     <div className={`split-pane${props.activePaneId === id ? ' is-focused' : ''}`} onFocusCapture={() => props.onSetActivePaneId(id)} onMouseDown={() => props.onSetActivePaneId(id)}>
-      <EditorPane {...props} tabs={orderedTabs} activeTabPath={path} sessionRestore={id === 'primary' ? props.sessionRestore : null} onSelectTab={(next) => {
+      <EditorPane {...props} paneId={id} tabs={orderedTabs} activeTabPath={path} sessionRestore={id === 'primary' ? props.sessionRestore : null} onSelectTab={(next) => {
         if (id === 'secondary' && next === props.activeTabPath) return;
         if (id === 'primary' && next === props.secondaryTabPath) props.onSetSecondaryTabPath(null);
         if (id === 'primary') props.onSelectTab(next); else props.onSetSecondaryTabPath(next);
@@ -2485,14 +2642,6 @@ export function EditorArea(props: EditorAreaProps) {
   );
   return <>
   <main className={`editor-area${props.splitOrientation ? ` is-split split-${props.splitOrientation}` : ''}`}>
-    <div className="split-toolbar" ref={splitMenuRef}>
-      <button type="button" className="split-menu-trigger" aria-label="Pengaturan Split Editor" aria-haspopup="menu" aria-expanded={splitMenuOpen} onClick={() => setSplitMenuOpen((open) => !open)}><Columns2 size={15} /></button>
-      {splitMenuOpen ? <div className="split-menu" role="menu">
-        <button type="button" role="menuitem" onClick={() => { openSplit('horizontal'); setSplitMenuOpen(false); }}>Split Kiri/Kanan</button>
-        <button type="button" role="menuitem" onClick={() => { openSplit('vertical'); setSplitMenuOpen(false); }}>Split Atas/Bawah</button>
-        {props.splitOrientation ? <button type="button" role="menuitem" onClick={() => { props.onSetSplitOrientation(null); props.onSetSecondaryTabPath(null); props.onSetActivePaneId('primary'); setSplitMenuOpen(false); }}>Tutup Split</button> : null}
-      </div> : null}
-    </div>
     {pane('primary', props.activeTabPath)}
     {props.splitOrientation ? (props.secondaryTabPath ? pane('secondary', props.secondaryTabPath) : <div className="split-pane split-empty" onFocusCapture={() => props.onSetActivePaneId('secondary')}><span>Pilih tab untuk membuka di pane ini.</span>{orderedTabs.filter((tab) => tab.path !== props.activeTabPath).map((tab) => <button type="button" key={tab.path} onClick={() => props.onSetSecondaryTabPath(tab.path)}>{tab.name}</button>)}</div>) : null}
   </main>

@@ -18,7 +18,7 @@ use git::{
 };
 use lsp::{
     lsp_completion, lsp_definition, lsp_did_change, lsp_did_close, lsp_did_open, lsp_did_save,
-    lsp_hover, lsp_stop_all,
+    lsp_hover, lsp_list_servers, lsp_stop_all,
 };
 use pty::{kill_pty, kill_pty_session, resize_pty, spawn_pty, write_pty};
 use recent_projects::{
@@ -124,6 +124,7 @@ pub fn run() {
             search_workspace_symbols,
             close_document_outline,
             lsp_did_open,
+            lsp_list_servers,
             lsp_did_change,
             lsp_did_save,
             lsp_did_close,

@@ -73,6 +73,11 @@ pub async fn format_document(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
@@ -108,6 +113,11 @@ pub async fn format_document(
             Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             _ => {
+                #[cfg(unix)]
+                let group = format!("-{}", child.id());
+                let _ = Command::new("kill")
+                    .args(["-KILL", "--", group.as_str()])
+                    .status();
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
