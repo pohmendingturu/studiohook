@@ -1,0 +1,68 @@
+.squish-switch-root {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  color: var(--gb-fg);
+  font: inherit;
+  font-size: 13px;
+}
+
+.squish-switch {
+  position: relative;
+  flex: 0 0 var(--ss-w);
+  width: var(--ss-w);
+  height: var(--ss-h);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ss-radius);
+  background: transparent;
+  cursor: pointer;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.squish-switch__track {
+  position: absolute;
+  inset: 0;
+  display: block;
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+  border-radius: var(--ss-radius);
+  background: var(--ss-track-off);
+  transition: background-color var(--ss-color-duration) ease-out, border-color var(--ss-color-duration) ease-out;
+}
+
+.squish-switch[data-on] .squish-switch__track {
+  border-color: var(--ss-track-on);
+  background: var(--ss-track-on);
+}
+
+.squish-switch__thumb {
+  position: absolute;
+  top: var(--ss-inset);
+  left: 0;
+  width: var(--ss-thumb-size);
+  height: var(--ss-thumb-size);
+  border-radius: var(--ss-thumb-radius);
+  background: var(--ss-thumb-off);
+  box-shadow: none;
+  transform: translateX(var(--ss-thumb-x));
+  transform-origin: center;
+  transition: transform var(--ss-move-duration) cubic-bezier(.2, .78, .25, 1), background-color var(--ss-color-duration) ease-out;
+}
+
+.squish-switch[data-on] .squish-switch__thumb { background: var(--ss-thumb-on); }
+.squish-switch[data-dragging] .squish-switch__thumb { transform: translateX(var(--ss-thumb-x)) scaleX(var(--ss-stretch)) scaleY(.88); transition: background-color var(--ss-color-duration) ease-out; }
+.squish-switch:not(:disabled):hover .squish-switch__thumb { background: var(--gb-fg-bright); }
+.squish-switch:not(:disabled):focus-visible { outline: 2px solid var(--gb-fg-bright); outline-offset: 3px; }
+.squish-switch:disabled { cursor: not-allowed; opacity: .68; }
+.squish-switch__label { min-width: 0; color: var(--gb-fg); cursor: pointer; user-select: none; -webkit-user-select: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .squish-switch__track,
+  .squish-switch__thumb { transition-duration: 1ms; }
+}

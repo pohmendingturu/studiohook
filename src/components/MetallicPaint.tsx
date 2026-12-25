@@ -1,4 +1,4 @@
-import { useEffect, useRef, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 
 export interface MetallicPaintProps {
   imageSrc?: string;
@@ -639,6 +639,8 @@ export default function MetallicPaint({
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<Engine | null>(null);
+  const latestShapeRef = useRef<Shape | null>(null);
+  const [contextEpoch, setContextEpoch] = useState(0);
   const settingsRef = useRef<Settings>(null as unknown as Settings);
 
   settingsRef.current = {
@@ -722,7 +724,9 @@ export default function MetallicPaint({
       raf: 0,
       last: 0,
       time: 0,
-      visible: true,
+      visible: false,
+      intersecting: false,
+      contextLost: false,
       ready: !parallel,
       queued: undefined as Shape | null | undefined,
       pending: false,
@@ -795,6 +799,7 @@ export default function MetallicPaint({
 
     const draw = () => {
       const s = settingsRef.current;
+      if (state.contextLost) return;
       if (!state.ready || state.pending || !state.hasImage) {
         gl.clearColor(0, 0, 0, 0);
         gl.clear(gl.COLOR_BUFFER_BIT);
@@ -837,7 +842,7 @@ export default function MetallicPaint({
 
     const frame = (now: number) => {
       state.raf = 0;
-      if (!state.alive) return;
+      if (!state.alive || state.contextLost || !state.visible) return;
       const s = settingsRef.current;
       const dt = state.last ? Math.min(0.05, (now - state.last) / 1000) : 1 / 60;
       state.last = now;
@@ -877,7 +882,9 @@ export default function MetallicPaint({
     };
 
     const wake = () => {
-      if (!state.raf && state.alive && state.visible) state.raf = requestAnimationFrame(frame);
+      if (!state.raf && state.alive && !state.contextLost && state.visible) {
+        state.raf = requestAnimationFrame(frame);
+      }
     };
 
     const dispose = () => {
@@ -886,6 +893,8 @@ export default function MetallicPaint({
       resizeObserver.disconnect();
       visibility.disconnect();
       canvas.removeEventListener('webglcontextlost', onLost);
+      canvas.removeEventListener('webglcontextrestored', onRestored);
+      document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
       container.removeEventListener('pointermove', onMove);
       container.removeEventListener('pointerleave', onLeave);
       if (engineRef.current === engine) engineRef.current = null;
@@ -917,6 +926,7 @@ export default function MetallicPaint({
     };
 
     const onMove = (event: PointerEvent) => {
+      if (reduce) return;
       const rect = container.getBoundingClientRect();
       state.targetX = clamp(((event.clientX - rect.left) / rect.width) * 2 - 1, -1.2, 1.2);
       state.targetY = clamp(((event.clientY - rect.top) / rect.height) * 2 - 1, -1.2, 1.2);
@@ -936,17 +946,42 @@ export default function MetallicPaint({
     resizeObserver.observe(container);
 
     const visibility = new IntersectionObserver(entries => {
-      state.visible = entries.some(entry => entry.isIntersecting);
+      state.intersecting = entries.some(entry => entry.isIntersecting);
+      state.visible = state.intersecting && document.visibilityState === 'visible';
+      if (!state.visible && state.raf) {
+        cancelAnimationFrame(state.raf);
+        state.raf = 0;
+        state.last = 0;
+      }
       if (state.visible) wake();
     });
     visibility.observe(container);
 
     const onLost = (event: Event) => {
       event.preventDefault();
-      dispose();
+      state.contextLost = true;
+      if (state.raf) cancelAnimationFrame(state.raf);
+      state.raf = 0;
+      state.last = 0;
+    };
+
+    const onRestored = () => {
+      if (state.alive) setContextEpoch((epoch) => epoch + 1);
+    };
+
+    const onDocumentVisibilityChange = () => {
+      state.visible = state.intersecting && document.visibilityState === 'visible';
+      if (!state.visible && state.raf) {
+        cancelAnimationFrame(state.raf);
+        state.raf = 0;
+        state.last = 0;
+      }
+      if (state.visible) wake();
     };
 
     canvas.addEventListener('webglcontextlost', onLost);
+    canvas.addEventListener('webglcontextrestored', onRestored);
+    document.addEventListener('visibilitychange', onDocumentVisibilityChange);
     container.addEventListener('pointermove', onMove);
     container.addEventListener('pointerleave', onLeave);
 
@@ -989,6 +1024,7 @@ export default function MetallicPaint({
         draw();
       },
       setImage: (shape: Shape | null) => {
+        latestShapeRef.current = shape;
         if (!state.ready) {
           state.queued = shape;
           return;
@@ -1007,12 +1043,13 @@ export default function MetallicPaint({
     engineRef.current = engine;
 
     resize();
-    draw();
+    if (latestShapeRef.current) engine.setImage(latestShapeRef.current);
+    else draw();
     if (state.ready) wake();
     else state.raf = requestAnimationFrame(poll);
 
     return dispose;
-  }, []);
+  }, [contextEpoch]);
 
   useEffect(() => {
     let active = true;

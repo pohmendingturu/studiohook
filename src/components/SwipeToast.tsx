@@ -27,26 +27,38 @@ export function SwipeToast({
   radius = 10,
   onClose,
 }: SwipeToastProps) {
-  const [remaining, setRemaining] = useState(duration);
   const [dragX, setDragX] = useState(0);
-  const [paused, setPaused] = useState(false);
-  const startedAt = useRef(0);
+  const [hovered, setHovered] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [documentHidden, setDocumentHidden] = useState(() => document.hidden);
+  const remainingRef = useRef(duration);
   const onCloseRef = useRef(onClose);
   const pointerStartX = useRef(0);
   const pointerId = useRef<number | null>(null);
   onCloseRef.current = onClose;
+  const paused = (pauseOnHover && hovered) || dragging || documentHidden;
 
   useEffect(() => {
-    if (remaining <= 0 || paused) return;
-    startedAt.current = Date.now();
-    const timer = window.setTimeout(() => onCloseRef.current(), remaining);
-    return () => window.clearTimeout(timer);
-  }, [paused, remaining]);
+    const updateVisibility = () => setDocumentHidden(document.hidden);
+    document.addEventListener('visibilitychange', updateVisibility);
+    return () => document.removeEventListener('visibilitychange', updateVisibility);
+  }, []);
+
+  useEffect(() => {
+    if (duration <= 0 || paused) return;
+    const startedAt = Date.now();
+    const timer = window.setTimeout(() => onCloseRef.current(), Math.max(0, remainingRef.current));
+    return () => {
+      window.clearTimeout(timer);
+      remainingRef.current = Math.max(0, remainingRef.current - (Date.now() - startedAt));
+    };
+  }, [duration, paused]);
 
   const startDrag = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!dismissible || event.button !== 0) return;
     pointerId.current = event.pointerId;
     pointerStartX.current = event.clientX - dragX;
+    setDragging(true);
     event.currentTarget.setPointerCapture(event.pointerId);
   };
   const moveDrag = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -57,15 +69,13 @@ export function SwipeToast({
   const endDrag = (event: React.PointerEvent<HTMLDivElement>) => {
     if (pointerId.current !== event.pointerId) return;
     pointerId.current = null;
-    if (Math.abs(dragX) > 90) onClose();
+    setDragging(false);
+    const delta = event.clientX - pointerStartX.current;
+    if (Math.abs(delta) > 90) onClose();
     else setDragX(0);
   };
-  const onEnter = () => {
-    if (!pauseOnHover || paused) return;
-    setRemaining((value) => Math.max(0, value - (Date.now() - startedAt.current)));
-    setPaused(true);
-  };
-  const onLeave = () => { if (pauseOnHover) setPaused(false); };
+  const onEnter = () => { if (pauseOnHover) setHovered(true); };
+  const onLeave = () => { if (pauseOnHover) setHovered(false); };
 
   return (
     <div

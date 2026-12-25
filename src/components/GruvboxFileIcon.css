@@ -1,0 +1,17 @@
+.material-theme-icon {
+  display: block;
+  flex: 0 0 auto;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.material-theme-folder-icon--open-fallback {
+  filter: saturate(0.8) brightness(1.08);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .material-theme-icon {
+    transition: none;
+  }
+}

@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   Braces,
   Contrast,
-  FolderOpen,
   GitBranch,
   Monitor,
   Save,
@@ -13,6 +12,7 @@ import { ThemePreference } from './TitleBar';
 
 interface StatusBarProps {
   workspaceName: string | null;
+  activeFilePath?: string | null;
   gitBranch?: string | null;
   gitChangeCount?: number;
   sessionType: string;
@@ -32,8 +32,16 @@ interface StatusBarProps {
   onCycleTheme: () => void;
 }
 
+function workspaceInitials(name: string): string {
+  const parts = name.trim().split(/[\s._-]+/).filter(Boolean);
+  return (parts.length > 1
+    ? `${parts[0][0] ?? ''}${parts[1][0] ?? ''}`
+    : (parts[0] ?? 'PR').slice(0, 2)).toLocaleUpperCase('id');
+}
+
 export function StatusBar({
   workspaceName,
+  activeFilePath = null,
   gitBranch = null,
   gitChangeCount = 0,
   sessionType,
@@ -55,23 +63,25 @@ export function StatusBar({
   return (
     <footer className="statusbar">
       <div className="statusbar-group">
-        <span
-          className="statusbar-corner-anchor"
-          title="StudioHook Personal Environment"
-          aria-hidden="true"
-        >
-          &gt;&lt;
-        </span>
-
         <button
           type="button"
-          className="statusbar-btn"
+          className="statusbar-btn statusbar-workspace-btn"
           onClick={onOpenWorkspace}
           title="Buka atau ganti folder workspace (Ctrl+O)"
         >
-          <FolderOpen size={13} />
+          <span className="statusbar-workspace-initials" aria-hidden="true">{workspaceInitials(workspaceName ?? 'Project')}</span>
           <span>{workspaceName ?? 'No Workspace'}</span>
         </button>
+
+        {activeFilePath ? (
+          <span
+            className="statusbar-file-path"
+            title={activeFilePath}
+            aria-label={`Berkas aktif: ${activeFilePath}`}
+          >
+            {activeFilePath.split(/[\\/]/).filter(Boolean).slice(-3).join(' › ')}
+          </span>
+        ) : null}
 
         {gitBranch && onOpenGit ? (
           <button
@@ -140,11 +150,11 @@ export function StatusBar({
           type="button"
           className="statusbar-btn"
           onClick={onCycleTheme}
-          title="Ganti kontras Gruvbox Material (Medium / Hard, Ctrl+K Ctrl+T)"
+          title="Ganti tampilan Slate Charcoal (Ctrl+K Ctrl+T)"
         >
           <Contrast size={13} />
           <span>
-            {themePreference === 'gruvbox-medium' ? 'Gruvbox Medium' : 'Gruvbox Hard'}
+            {themePreference === 'gruvbox-medium' ? 'Slate Charcoal' : 'Slate Charcoal +'}
           </span>
         </button>
       </div>

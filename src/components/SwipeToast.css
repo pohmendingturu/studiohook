@@ -21,8 +21,8 @@
   gap: 12px;
   padding: 12px 42px 14px 16px;
   overflow: hidden;
-  color: #d4be98;
-  background: #282828;
+  color: var(--gb-fg);
+  background: var(--surface-sidebar);
   border: 1px solid var(--gb-bg2);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
   font-size: 13px;
@@ -33,11 +33,11 @@
 }
 
 .swipe-toast:active { cursor: grabbing; }
-.swipe-toast.is-success, .swipe-toast.is-info { --swipe-fuse: #FCB42C; }
-.swipe-toast.is-warning, .swipe-toast.is-error { --swipe-fuse: #E74D02; }
+.swipe-toast.is-success, .swipe-toast.is-info { --swipe-fuse: var(--gb-green); }
+.swipe-toast.is-warning, .swipe-toast.is-error { --swipe-fuse: var(--gb-red); }
 
 .swipe-toast-copy { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.swipe-toast-copy strong { color: #d4be98; font-size: 14px; font-weight: 600; }
+.swipe-toast-copy strong { color: var(--gb-fg); font-size: 14px; font-weight: 600; }
 .swipe-toast-copy span { color: var(--gb-fg-muted); font-size: 13px; overflow-wrap: anywhere; }
 
 .swipe-toast-close {
@@ -50,10 +50,10 @@
   place-items: center;
   color: var(--gb-fg-muted);
   background: transparent;
-  border-radius: 4px;
+  border-radius: 50%;
 }
 
-.swipe-toast-close:hover, .swipe-toast-close:focus-visible { color: #d4be98; background: var(--surface-hover); }
+.swipe-toast-close:hover, .swipe-toast-close:focus-visible { color: var(--gb-fg); background: var(--surface-hover); }
 .swipe-toast-close:focus-visible { outline: 2px solid var(--swipe-fuse); outline-offset: 1px; }
 
 .swipe-toast-fuse {

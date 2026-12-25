@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { ActivityBar, ActivityModule } from './components/ActivityBar';
 import {
   BottomPanel,
@@ -15,6 +15,7 @@ import {
   OpenDocumentTab,
 } from './components/EditorArea';
 import { GitPanel } from './components/GitPanel';
+import { AgentGate, type AgentGateDecision, type AgentGateScope } from './components/AgentGate';
 import { ToastProvider, useToast } from './components/ToastProvider';
 import { RecentProjectsModal } from './components/RecentProjectsModal';
 import { SearchPanel } from './components/SearchPanel';
@@ -28,6 +29,8 @@ import {
 } from './components/SideBar';
 import { StatusBar } from './components/StatusBar';
 import { ThemePreference, TitleBar } from './components/TitleBar';
+import { buildRunCommand, isSafeRunCwd, loadRunProfileStore, saveRunProfileStore, suggestedRunProfiles, type RunProfile, type RunProfileStore } from './lib/runProfiles';
+import { isPathInsideTrustedFolder, loadTrustedFolderPaths, normalizeTrustedFolderPath, saveTrustedFolderPaths, workspaceFolderAbsolutePath } from './lib/trustedFolders';
 import {
   closeDocumentOutline,
   closeWindow,
@@ -64,6 +67,7 @@ import {
   pickSaveAsPath,
   parseDocumentOutline,
   readFileContent,
+  readImageFile,
   renameEntry,
   recordActiveWorkspace,
   RuntimeEnvironment,
@@ -79,6 +83,13 @@ import {
   WorkspaceFsChange,
   WorkspaceFsChangePayload,
   writeFileContent,
+  getActiveTerminalActivities,
+  onTerminalActivityUpdated,
+  getActiveAgentTurns,
+  onAgentTurnUpdated,
+  retryTerminalActivity,
+  TerminalActivity,
+  AgentTurn,
 } from './lib/ipc';
 
 const SAVE_MODE_STORAGE_KEY = 'studiohook.saveMode';
@@ -88,9 +99,28 @@ const CHORD_TIMEOUT_MS = 1500;
 const WATCHER_BATCH_DELAY_MS = 120;
 const SELF_WRITE_SUPPRESSION_MS = 1600;
 
-interface EditorNotice {
-  id: number;
-  message: string;
+function isBinaryImagePath(path: string): boolean {
+  return /\.(png|jpe?g|webp|gif|bmp|ico|avif)$/i.test(path);
+}
+
+interface PendingFolderEdit {
+  workspacePath: string;
+  folderPath: string;
+  title: string;
+  description: string;
+  run: () => Promise<void>;
+  resolve: (allowed: boolean) => void;
+}
+
+interface PendingWorkspaceTrust {
+  name: string;
+  path: string;
+  resolve: (trusted: boolean) => void;
+}
+
+function parentFolderPath(path: string): string {
+  const separator = path.lastIndexOf('/');
+  return separator < 0 ? '' : path.slice(0, separator);
 }
 
 function extractErrorMessage(err: unknown, fallback: string): string {
@@ -255,6 +285,7 @@ function AppContent() {
   const [saveMode, setSaveMode] = useState<SaveMode>(readInitialSaveMode);
   const [activeModule, setActiveModule] = useState<ActivityModule>('explorer');
   const [isSideBarOpen, setIsSideBarOpen] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState(226);
   const [isBottomPanelOpen, setIsBottomPanelOpen] = useState(false);
   const [bottomPanelHeight, setBottomPanelHeight] = useState(204);
   const [isBottomPanelResizing, setIsBottomPanelResizing] = useState(false);
@@ -295,7 +326,96 @@ function AppContent() {
   }, []);
 
   const [workspace, setWorkspace] = useState<WorkspaceRoot | null>(null);
+  const [trustedFolderPaths, setTrustedFolderPaths] = useState<string[]>(loadTrustedFolderPaths);
+  const trustedFolderPathsRef = useRef(trustedFolderPaths);
+  trustedFolderPathsRef.current = trustedFolderPaths;
+  const [workspaceTrustGate, setWorkspaceTrustGate] = useState<PendingWorkspaceTrust | null>(null);
+  const activeWorkspaceTrustRef = useRef<PendingWorkspaceTrust | null>(null);
+  const [terminalActivities, setTerminalActivities] = useState<TerminalActivity[]>([]);
+  const activityRemovalTimersRef = useRef(new Map<string, number>());
+  const [agentTurns, setAgentTurns] = useState<AgentTurn[]>([]);
+  const agentTurnRemovalTimersRef = useRef(new Map<string, number>());
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const receivedDuringLoad = new Set<string>();
+    const workspacePath = workspace?.path ?? null;
+    setTerminalActivities([]);
+    const accept = (activity: TerminalActivity) => {
+      if (disposed) return;
+      if (!workspacePath || !(activity.effectiveCwd === workspacePath || activity.effectiveCwd.startsWith(`${workspacePath.replace(/\/$/, '')}/`))) return;
+      receivedDuringLoad.add(activity.taskId);
+      if (activityRemovalTimersRef.current.has(activity.taskId)) {
+        window.clearTimeout(activityRemovalTimersRef.current.get(activity.taskId));
+        activityRemovalTimersRef.current.delete(activity.taskId);
+      }
+      setTerminalActivities((current) => [...current.filter((item) => item.taskId !== activity.taskId), activity]);
+      if (activity.status === 'done' || activity.status === 'error') {
+        const timer = window.setTimeout(() => {
+          activityRemovalTimersRef.current.delete(activity.taskId);
+          setTerminalActivities((current) => current.filter((item) => item.taskId !== activity.taskId));
+        }, 3000);
+        activityRemovalTimersRef.current.set(activity.taskId, timer);
+      }
+    };
+    void getActiveTerminalActivities(workspacePath).then((items) => {
+      if (!disposed) {
+        for (const item of items) {
+          if (!receivedDuringLoad.has(item.taskId)) accept(item);
+        }
+      }
+    }).catch(() => {});
+    void onTerminalActivityUpdated(accept).then((off) => { if (disposed) off(); else unlisten = off; });
+    return () => {
+      disposed = true;
+      unlisten?.();
+      for (const timer of activityRemovalTimersRef.current.values()) window.clearTimeout(timer);
+      activityRemovalTimersRef.current.clear();
+    };
+  }, [workspace?.path]);
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const receivedDuringLoad = new Set<string>();
+    const workspacePath = workspace?.path ?? null;
+    setAgentTurns([]);
+    const accept = (turn: AgentTurn) => {
+      const normalizedWorkspace = workspacePath?.replace(/\/$/, '');
+      if (disposed || !normalizedWorkspace || !(turn.effectiveCwd === normalizedWorkspace || turn.effectiveCwd.startsWith(`${normalizedWorkspace}/`))) return;
+      receivedDuringLoad.add(turn.turnKey);
+      const priorTimer = agentTurnRemovalTimersRef.current.get(turn.turnKey);
+      if (priorTimer !== undefined) {
+        window.clearTimeout(priorTimer);
+        agentTurnRemovalTimersRef.current.delete(turn.turnKey);
+      }
+      setAgentTurns((current) => [...current.filter((item) => item.turnKey !== turn.turnKey), turn]);
+      if (turn.status === 'done' || turn.status === 'error') {
+        const timer = window.setTimeout(() => {
+          agentTurnRemovalTimersRef.current.delete(turn.turnKey);
+          setAgentTurns((current) => current.filter((item) => item.turnKey !== turn.turnKey));
+        }, 3000);
+        agentTurnRemovalTimersRef.current.set(turn.turnKey, timer);
+      }
+    };
+    if (workspacePath) {
+      void getActiveAgentTurns(workspacePath).then((items) => {
+        if (!disposed) for (const item of items) if (!receivedDuringLoad.has(item.turnKey)) accept(item);
+      }).catch(() => {});
+      void onAgentTurnUpdated(accept).then((off) => { if (disposed) off(); else unlisten = off; });
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+      for (const timer of agentTurnRemovalTimersRef.current.values()) window.clearTimeout(timer);
+      agentTurnRemovalTimersRef.current.clear();
+    };
+  }, [workspace?.path]);
+  const [folderEditGate, setFolderEditGate] = useState<PendingFolderEdit | null>(null);
+  const [folderEditDecision, setFolderEditDecision] = useState<AgentGateDecision>(null);
+  const [folderEditScope, setFolderEditScope] = useState<AgentGateScope>('session');
   const [fileTree, setFileTree] = useState<FileNode[]>([]);
+  const [runProfileState, setRunProfileState] = useState<{ workspacePath: string | null; store: RunProfileStore }>({ workspacePath: null, store: { profiles: [], activeProfileId: null } });
+  const [htmlPreviewRequest, setHtmlPreviewRequest] = useState<{ id: number; path: string; action: 'split' | 'full' | 'refresh' | 'editor' } | null>(null);
   const [openTabs, setOpenTabs] = useState<OpenDocumentTab[]>([]);
   const [pinnedTabPaths, setPinnedTabPaths] = useState<Set<string>>(() => new Set());
   const [activeTabPath, setActiveTabPath] = useState<string | null>(null);
@@ -315,7 +435,6 @@ function AppContent() {
   const [jumpTarget, setJumpTarget] = useState<EditorJumpTarget | null>(null);
   const [editorActionRequest, setEditorActionRequest] =
     useState<EditorActionRequest | null>(null);
-  const [editorNotice, setEditorNotice] = useState<EditorNotice | null>(null);
   const [pathMigrations, setPathMigrations] = useState<{
     migrations: Array<{
       fromPath: string;
@@ -351,6 +470,7 @@ function AppContent() {
   );
   const [terminalCommandRequest, setTerminalCommandRequest] =
     useState<TerminalCommandRequest | null>(null);
+  const terminalRequestSequenceRef = useRef(0);
 
   const [searchFolderScope, setSearchFolderScope] = useState('');
   const [searchFocusNonce, setSearchFocusNonce] = useState(0);
@@ -358,6 +478,7 @@ function AppContent() {
   const [explorerFocusNonce, setExplorerFocusNonce] = useState(0);
   const [skipEditorFocusPath, setSkipEditorFocusPath] = useState<string | null>(null);
   const [terminalFocusNonce, setTerminalFocusNonce] = useState(0);
+  const [terminalFocusSessionId, setTerminalFocusSessionId] = useState<string | null>(null);
 
   const latestContentsRef = useRef(new Map<string, string>());
   const sessionPositionsRef = useRef(new Map<string, WorkspaceSessionTab>());
@@ -376,7 +497,6 @@ function AppContent() {
   const autoSavePausedRef = useRef(new Set<string>());
   const saveAsPendingRef = useRef(new Set<string>());
   const documentEpochsRef = useRef(new Map<string, number>());
-  const editorNoticeSequenceRef = useRef(0);
   const pathMigrationSequenceRef = useRef(0);
   const selfWritesRef = useRef(
     new Map<string, { expiresAt: number; recursive: boolean }>(),
@@ -396,11 +516,211 @@ function AppContent() {
   const startupRestoreStartedRef = useRef(false);
   const workspaceOperationSequenceRef = useRef(0);
   const manualWorkspaceOpenRequestedRef = useRef(false);
+  const folderEditQueueRef = useRef<PendingFolderEdit[]>([]);
+  const activeFolderEditRef = useRef<PendingFolderEdit | null>(null);
+  const processingFolderEditRef = useRef(false);
+  const folderEditCompletedRef = useRef(false);
+  const folderEditPermissionsRef = useRef(new Map<string, Set<string>>());
+  const processFolderEditQueueRef = useRef<() => void>(() => {});
 
   openTabsRef.current = openTabs;
   pinnedTabPathsRef.current = pinnedTabPaths;
   activeTabPathRef.current = activeTabPath;
   workspacePathRef.current = workspace?.path ?? null;
+
+  const requestWorkspaceTrust = useCallback((selected: WorkspaceRoot) => {
+    const path = normalizeTrustedFolderPath(selected.path);
+    if (!path) {
+      notify('Folder tidak dapat dipercaya', 'error', 'Path folder tidak valid.');
+      return Promise.resolve(false);
+    }
+    if (trustedFolderPathsRef.current.includes(path)) return Promise.resolve(true);
+    if (activeWorkspaceTrustRef.current) return Promise.resolve(false);
+
+    return new Promise<boolean>((resolve) => {
+      const request = { name: selected.name, path, resolve };
+      activeWorkspaceTrustRef.current = request;
+      setWorkspaceTrustGate(request);
+    });
+  }, [notify]);
+
+  const handleWorkspaceTrustDecision = useCallback((decision: AgentGateDecision) => {
+    const request = activeWorkspaceTrustRef.current;
+    if (!request) return;
+    if (decision !== 'allow') {
+      activeWorkspaceTrustRef.current = null;
+      setWorkspaceTrustGate(null);
+      request.resolve(false);
+      notify('Pembukaan folder dibatalkan', 'info', request.name);
+      return;
+    }
+
+    const nextPaths = [...new Set([...trustedFolderPathsRef.current, request.path])];
+    if (!saveTrustedFolderPaths(nextPaths)) {
+      activeWorkspaceTrustRef.current = null;
+      setWorkspaceTrustGate(null);
+      request.resolve(false);
+      notify('Folder tidak tersimpan sebagai tepercaya', 'error', 'Penyimpanan lokal tidak tersedia; folder tidak dibuka.');
+      return;
+    }
+
+    trustedFolderPathsRef.current = nextPaths;
+    setTrustedFolderPaths(nextPaths);
+    activeWorkspaceTrustRef.current = null;
+    setWorkspaceTrustGate(null);
+    request.resolve(true);
+    notify('Folder dipercaya', 'success', request.name);
+  }, [notify]);
+
+  const closeWorkspaceTrustGate = useCallback(() => {
+    handleWorkspaceTrustDecision('deny');
+  }, [handleWorkspaceTrustDecision]);
+
+  const revokeTrustedFolder = useCallback((path: string) => {
+    const normalized = normalizeTrustedFolderPath(path);
+    if (!normalized) return;
+    const nextPaths = trustedFolderPathsRef.current.filter((entry) => entry !== normalized);
+    if (!saveTrustedFolderPaths(nextPaths)) {
+      notify('Kepercayaan tidak dicabut', 'error', 'Penyimpanan lokal tidak tersedia.');
+      return;
+    }
+    trustedFolderPathsRef.current = nextPaths;
+    setTrustedFolderPaths(nextPaths);
+    folderEditPermissionsRef.current.clear();
+    notify('Kepercayaan folder dicabut', 'info', normalized);
+  }, [notify]);
+
+  const processFolderEditQueue = useCallback(() => {
+    if (activeFolderEditRef.current || processingFolderEditRef.current) return;
+    const request = folderEditQueueRef.current.shift();
+    if (!request) return;
+    const grantedFolders = folderEditPermissionsRef.current.get(request.workspacePath);
+    const requiresExplicitConfirmation = /hapus|terminal|perintah/i.test(request.title);
+    const absoluteTargetFolder = workspaceFolderAbsolutePath(request.workspacePath, request.folderPath);
+    const workspaceTrusted = Boolean(absoluteTargetFolder && trustedFolderPathsRef.current.some((trustedPath) =>
+      isPathInsideTrustedFolder(absoluteTargetFolder, trustedPath),
+    ));
+    const sessionAllowed = Boolean(absoluteTargetFolder && grantedFolders && [...grantedFolders].some((folder) =>
+      folder === '' || request.folderPath === folder || request.folderPath.startsWith(`${folder}/`),
+    ));
+    const alreadyAllowed = !requiresExplicitConfirmation && (workspaceTrusted || sessionAllowed);
+    if (alreadyAllowed) {
+      processingFolderEditRef.current = true;
+      void request.run().catch((error: unknown) => {
+        notify('Aksi folder gagal', 'error', extractErrorMessage(error, 'Operasi tidak berhasil.'));
+      }).finally(() => {
+        request.resolve(true);
+        processingFolderEditRef.current = false;
+        processFolderEditQueueRef.current();
+      });
+      return;
+    }
+    activeFolderEditRef.current = request;
+    folderEditCompletedRef.current = false;
+    setFolderEditGate(request);
+    setFolderEditDecision(null);
+    setFolderEditScope('session');
+  }, [notify]);
+  processFolderEditQueueRef.current = processFolderEditQueue;
+
+  const requestFolderEdit = useCallback((
+    folderPath: string,
+    title: string,
+    run: () => Promise<void>,
+  ) => {
+    const activeWorkspacePath = workspace?.path;
+    if (!activeWorkspacePath) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const request: PendingFolderEdit = {
+        workspacePath: activeWorkspacePath,
+        folderPath,
+        title,
+        description: `Aksi ini akan mengubah berkas di ${folderPath || workspace?.name || 'folder proyek'}.`,
+        run,
+        resolve,
+      };
+      folderEditQueueRef.current.push(request);
+      processFolderEditQueueRef.current();
+    });
+  }, [workspace]);
+
+  useEffect(() => {
+    const activeWorkspacePath = workspace?.path ?? null;
+    const activeRequest = activeFolderEditRef.current;
+    if (activeRequest && activeRequest.workspacePath !== activeWorkspacePath) {
+      activeFolderEditRef.current = null;
+      activeRequest.resolve(false);
+      folderEditCompletedRef.current = false;
+      setFolderEditGate(null);
+      setFolderEditDecision(null);
+    }
+
+    const pendingRequests = folderEditQueueRef.current;
+    folderEditQueueRef.current = [];
+    for (const request of pendingRequests) {
+      if (request.workspacePath === activeWorkspacePath) {
+        folderEditQueueRef.current.push(request);
+      } else {
+        request.resolve(false);
+      }
+    }
+    if (!activeFolderEditRef.current) processFolderEditQueueRef.current();
+  }, [workspace?.path]);
+
+  const handleFolderEditDecision = useCallback((decision: AgentGateDecision, scope: AgentGateScope) => {
+    const request = activeFolderEditRef.current;
+    if (!request) return;
+    if (decision === null) {
+      if (folderEditDecision === 'allow' && folderEditScope === 'session') {
+        const permissions = folderEditPermissionsRef.current.get(request.workspacePath);
+        permissions?.delete(request.folderPath);
+        if (permissions?.size === 0) folderEditPermissionsRef.current.delete(request.workspacePath);
+        notify('Izin folder dicabut', 'info', request.folderPath || workspace?.name || 'Folder proyek');
+      }
+      setFolderEditDecision(null);
+      return;
+    }
+    if (decision === 'deny') {
+      setFolderEditDecision('deny');
+      request.resolve(false);
+      notify('Aksi folder dibatalkan', 'info', request.title);
+      return;
+    }
+    if (workspacePathRef.current !== request.workspacePath) {
+      request.resolve(false);
+      setFolderEditDecision('deny');
+      notify('Workspace berubah', 'warning', 'Aksi folder tidak dijalankan.');
+      return;
+    }
+    setFolderEditScope(scope);
+    setFolderEditDecision('allow');
+    if (scope === 'session') {
+      const permissions = folderEditPermissionsRef.current.get(request.workspacePath) ?? new Set<string>();
+      permissions.add(request.folderPath);
+      folderEditPermissionsRef.current.set(request.workspacePath, permissions);
+    }
+    notify('Izin folder diberikan', 'success', `${request.folderPath || workspace?.name || 'Folder proyek'} · ${scope === 'session' ? 'sesi ini' : 'sekali'}`);
+    if (folderEditCompletedRef.current) return;
+    folderEditCompletedRef.current = true;
+    processingFolderEditRef.current = true;
+    void request.run().catch((error: unknown) => {
+      notify('Aksi folder gagal', 'error', extractErrorMessage(error, 'Operasi tidak berhasil.'));
+    }).finally(() => {
+      request.resolve(true);
+      processingFolderEditRef.current = false;
+      processFolderEditQueueRef.current();
+    });
+  }, [folderEditDecision, folderEditScope, notify, workspace?.name]);
+
+  const closeFolderEditGate = useCallback(() => {
+    const request = activeFolderEditRef.current;
+    if (request && folderEditDecision === null) request.resolve(false);
+    activeFolderEditRef.current = null;
+    folderEditCompletedRef.current = false;
+    setFolderEditGate(null);
+    setFolderEditDecision(null);
+    processFolderEditQueueRef.current();
+  }, [folderEditDecision]);
 
   useEffect(() => {
     setSkipEditorFocusPath(null);
@@ -422,12 +742,8 @@ function AppContent() {
   );
 
   const showEditorNotice = useCallback((error: unknown, fallback: string) => {
-    editorNoticeSequenceRef.current += 1;
-    setEditorNotice({
-      id: editorNoticeSequenceRef.current,
-      message: extractErrorMessage(error, fallback),
-    });
-  }, []);
+    notify('Operasi editor gagal', 'error', extractErrorMessage(error, fallback));
+  }, [notify]);
 
   const persistSessionSnapshot = useCallback((workspacePath: string) => {
     if (
@@ -921,6 +1237,21 @@ function AppContent() {
         return;
       }
       try {
+        if (isBinaryImagePath(filePath)) {
+          const imagePreview = await readImageFile(filePath);
+          const name = filePath.split(/[\\/]/).pop() ?? filePath;
+          if (!addTabWithinLimit({
+            path: filePath,
+            name,
+            language: 'Image',
+            content: '',
+            isDirty: false,
+            imagePreview,
+          })) return;
+          setActiveTabPath(filePath);
+          setCursorPosition({ line: 1, column: 1 });
+          return;
+        }
         const doc = await readFileContent(filePath);
         if (openTabsRef.current.some((tab) => tab.path === doc.path)) {
           setActiveTabPath(doc.path);
@@ -1031,6 +1362,26 @@ function AppContent() {
           continue;
         }
         try {
+          if (isBinaryImagePath(savedPosition.path)) {
+            const imagePreview = await readImageFile(savedPosition.path);
+            if (sequence !== workspaceOperationSequenceRef.current) return;
+            const name = savedPosition.path.split(/[\\/]/).pop() ?? savedPosition.path;
+            restoredTabs.push({
+              path: savedPosition.path,
+              name,
+              language: 'Image',
+              content: '',
+              isDirty: false,
+              imagePreview,
+            });
+            restorePositions.set(savedPosition.path, {
+              path: savedPosition.path,
+              line: 1,
+              column: 1,
+              scrollTop: 0,
+            });
+            continue;
+          }
           const doc = await readFileContent(savedPosition.path);
           if (sequence !== workspaceOperationSequenceRef.current) return;
           const position: WorkspaceSessionTab = {
@@ -1143,6 +1494,13 @@ function AppContent() {
     showEditorNotice,
   ]);
 
+  const openWorkspaceAfterTrust = useCallback(async (selected: WorkspaceRoot, sequence: number) => {
+    const trusted = await requestWorkspaceTrust(selected);
+    if (!trusted || sequence !== workspaceOperationSequenceRef.current) return false;
+    await handleWorkspaceOpened(selected, sequence);
+    return true;
+  }, [handleWorkspaceOpened, requestWorkspaceTrust]);
+
   const runWorkspaceSwitch = useCallback(async (operation: () => Promise<void>) => {
     workspaceSwitchCountRef.current += 1;
     const previous = workspaceSwitchChainRef.current;
@@ -1182,11 +1540,11 @@ function AppContent() {
       if (sequence !== workspaceOperationSequenceRef.current) return;
       const selected = await openWorkspaceFolder();
       if (!selected || sequence !== workspaceOperationSequenceRef.current) return;
-      await handleWorkspaceOpened(selected, sequence);
+      await openWorkspaceAfterTrust(selected, sequence);
     });
   }, [
     flushCurrentWorkspaceSession,
-    handleWorkspaceOpened,
+    openWorkspaceAfterTrust,
     runWorkspaceSwitch,
     showEditorNotice,
   ]);
@@ -1204,12 +1562,12 @@ function AppContent() {
         }
         if (sequence !== workspaceOperationSequenceRef.current) return;
         const selected = await openRecentProject(projectPath);
-        await handleWorkspaceOpened(selected, sequence);
+        await openWorkspaceAfterTrust(selected, sequence);
       });
     },
     [
       flushCurrentWorkspaceSession,
-      handleWorkspaceOpened,
+      openWorkspaceAfterTrust,
       runWorkspaceSwitch,
       showEditorNotice,
     ],
@@ -1234,7 +1592,7 @@ function AppContent() {
             const selected = await openRecentProject(project.path);
             // Once Rust changes the active root, finish synchronizing the UI before
             // a queued manual workspace switch can start.
-            await handleWorkspaceOpened(selected, sequence);
+            await openWorkspaceAfterTrust(selected, sequence);
             return;
           } catch (error: unknown) {
             const code =
@@ -1261,7 +1619,7 @@ function AppContent() {
         }
       }
     });
-  }, [handleWorkspaceOpened, runWorkspaceSwitch, startupRestoreEnabled]);
+  }, [openWorkspaceAfterTrust, runWorkspaceSwitch, startupRestoreEnabled]);
 
   const handleSelectActivityModule = useCallback(
     (module: ActivityModule) => {
@@ -1354,28 +1712,31 @@ function AppContent() {
 
   const handleCreateFile = useCallback(
     async (relativePath: string) => {
-      const doc = await createFile(relativePath);
-      markSelfWrite(doc.path);
-      autoSavePausedRef.current.delete(doc.path);
-      setPathConflict(doc.path, null);
-      await refreshWorkspaceTree();
-      void refreshGitStatus();
-      const added = addTabWithinLimit({
-        path: doc.path,
-        name: doc.name,
-        language: doc.language,
-        content: doc.content,
-        isDirty: false,
+      await requestFolderEdit(parentFolderPath(relativePath), 'Buat berkas', async () => {
+        const doc = await createFile(relativePath);
+        markSelfWrite(doc.path);
+        autoSavePausedRef.current.delete(doc.path);
+        setPathConflict(doc.path, null);
+        await refreshWorkspaceTree();
+        void refreshGitStatus();
+        const added = addTabWithinLimit({
+          path: doc.path,
+          name: doc.name,
+          language: doc.language,
+          content: doc.content,
+          isDirty: false,
+        });
+        if (!added) return;
+        setActiveTabPath(doc.path);
+        setCursorPosition({ line: 1, column: 1 });
+        void initializeDocumentIntelligence(doc.path, doc.content);
       });
-      if (!added) return;
-      setActiveTabPath(doc.path);
-      setCursorPosition({ line: 1, column: 1 });
-      void initializeDocumentIntelligence(doc.path, doc.content);
     },
     [
       addTabWithinLimit,
       initializeDocumentIntelligence,
       markSelfWrite,
+      requestFolderEdit,
       refreshGitStatus,
       refreshWorkspaceTree,
       setPathConflict,
@@ -1384,44 +1745,48 @@ function AppContent() {
 
   const handleCreateDirectory = useCallback(
     async (relativePath: string) => {
-      await createDirectory(relativePath);
-      markSelfWrite(relativePath, true);
-      await refreshWorkspaceTree();
-      void refreshGitStatus();
+      await requestFolderEdit(parentFolderPath(relativePath), 'Buat folder', async () => {
+        await createDirectory(relativePath);
+        markSelfWrite(relativePath, true);
+        await refreshWorkspaceTree();
+        void refreshGitStatus();
+      });
     },
-    [markSelfWrite, refreshGitStatus, refreshWorkspaceTree],
+    [markSelfWrite, refreshGitStatus, refreshWorkspaceTree, requestFolderEdit],
   );
 
   const handleRenameEntry = useCallback(
     async (oldPath: string, newPath: string): Promise<string> => {
-      markSelfWrite(oldPath, true);
-      markSelfWrite(newPath, true);
-      const normalizedNewPath = await renameEntry(oldPath, newPath);
-      markSelfWrite(normalizedNewPath, true);
-      await refreshWorkspaceTree();
-      void refreshGitStatus();
+      let normalizedNewPath = newPath;
+      const allowed = await requestFolderEdit(parentFolderPath(oldPath), 'Ubah nama berkas/folder', async () => {
+        markSelfWrite(oldPath, true);
+        markSelfWrite(newPath, true);
+        normalizedNewPath = await renameEntry(oldPath, newPath);
+        markSelfWrite(normalizedNewPath, true);
+        await refreshWorkspaceTree();
+        void refreshGitStatus();
 
-      const newName = normalizedNewPath.split('/').pop() ?? normalizedNewPath;
-      const tabsBeforeRename = openTabsRef.current;
-      const affectedTabs = tabsBeforeRename.filter(
-        (tab) => tab.path === oldPath || tab.path.startsWith(`${oldPath}/`),
-      );
-      const nextPinnedPaths = new Set(pinnedTabPathsRef.current);
-      let pinnedPathsChanged = false;
-      for (const tab of affectedTabs) {
-        if (!nextPinnedPaths.has(tab.path)) continue;
-        nextPinnedPaths.delete(tab.path);
-        pinnedPathsChanged = true;
-        nextPinnedPaths.add(
-          tab.path === oldPath
-            ? normalizedNewPath
-            : `${normalizedNewPath}${tab.path.slice(oldPath.length)}`,
+        const newName = normalizedNewPath.split('/').pop() ?? normalizedNewPath;
+        const tabsBeforeRename = openTabsRef.current;
+        const affectedTabs = tabsBeforeRename.filter(
+          (tab) => tab.path === oldPath || tab.path.startsWith(`${oldPath}/`),
         );
-      }
-      if (pinnedPathsChanged) {
-        pinnedTabPathsRef.current = nextPinnedPaths;
-        setPinnedTabPaths(nextPinnedPaths);
-      }
+        const nextPinnedPaths = new Set(pinnedTabPathsRef.current);
+        let pinnedPathsChanged = false;
+        for (const tab of affectedTabs) {
+          if (!nextPinnedPaths.has(tab.path)) continue;
+          nextPinnedPaths.delete(tab.path);
+          pinnedPathsChanged = true;
+          nextPinnedPaths.add(
+            tab.path === oldPath
+              ? normalizedNewPath
+              : `${normalizedNewPath}${tab.path.slice(oldPath.length)}`,
+          );
+        }
+        if (pinnedPathsChanged) {
+          pinnedTabPathsRef.current = nextPinnedPaths;
+          setPinnedTabPaths(nextPinnedPaths);
+        }
       const latestByPath = new Map(
         affectedTabs.map((tab) => [
           tab.path,
@@ -1504,8 +1869,8 @@ function AppContent() {
       if (affectedTabs.length > 0 && workspacePathRef.current) {
         scheduleWorkspaceSessionSave(workspacePathRef.current);
       }
-
-      return normalizedNewPath;
+      });
+      return allowed ? normalizedNewPath : oldPath;
     },
     [
       initializeDocumentIntelligence,
@@ -1514,6 +1879,7 @@ function AppContent() {
       teardownDocumentIntelligence,
       markSelfWrite,
       scheduleWorkspaceSessionSave,
+      requestFolderEdit,
       workspace,
       setPathMigrations,
     ],
@@ -1521,28 +1887,30 @@ function AppContent() {
 
   const handleDeleteEntry = useCallback(
     async (targetPath: string) => {
-      try {
-        markSelfWrite(targetPath, true);
-        await deleteEntry(targetPath);
-        await refreshWorkspaceTree();
-        void refreshGitStatus();
+      await requestFolderEdit(parentFolderPath(targetPath), 'Hapus berkas/folder', async () => {
+        try {
+          markSelfWrite(targetPath, true);
+          await deleteEntry(targetPath);
+          await refreshWorkspaceTree();
+          void refreshGitStatus();
 
-        for (const tab of openTabsRef.current) {
-          if (isPathOrDescendant(tab.path, targetPath)) {
-            pauseAutoSaveForConflict(tab.path, { kind: 'deleted' }, false);
+          for (const tab of openTabsRef.current) {
+            if (isPathOrDescendant(tab.path, targetPath)) {
+              pauseAutoSaveForConflict(tab.path, { kind: 'deleted' }, false);
+            }
           }
-        }
 
-        setExplorerClipboard((prev) =>
-          prev &&
-          (prev.path === targetPath || prev.path.startsWith(`${targetPath}/`))
-            ? null
-            : prev,
-        );
-        notify('Item dihapus', 'warning', targetPath);
-      } catch (error) {
-        notify('Gagal menghapus item', 'error', error instanceof Error ? error.message : 'Operasi tidak berhasil.');
-      }
+          setExplorerClipboard((prev) =>
+            prev &&
+            (prev.path === targetPath || prev.path.startsWith(`${targetPath}/`))
+              ? null
+              : prev,
+          );
+          notify('Item dihapus', 'warning', targetPath);
+        } catch (error) {
+          notify('Gagal menghapus item', 'error', error instanceof Error ? error.message : 'Operasi tidak berhasil.');
+        }
+      });
     },
     [
       markSelfWrite,
@@ -1550,6 +1918,7 @@ function AppContent() {
       refreshGitStatus,
       refreshWorkspaceTree,
       notify,
+      requestFolderEdit,
     ],
   );
 
@@ -1574,11 +1943,13 @@ function AppContent() {
         : finalName;
 
       if (explorerClipboard.mode === 'copy') {
-        markSelfWrite(destPath, true);
-        const copiedPath = await copyEntry(explorerClipboard.path, destPath);
-        markSelfWrite(copiedPath, true);
-        await refreshWorkspaceTree();
-        void refreshGitStatus();
+        await requestFolderEdit(targetDirPath, 'Salin berkas/folder', async () => {
+          markSelfWrite(destPath, true);
+          const copiedPath = await copyEntry(explorerClipboard.path, destPath);
+          markSelfWrite(copiedPath, true);
+          await refreshWorkspaceTree();
+          void refreshGitStatus();
+        });
       } else {
         await handleRenameEntry(explorerClipboard.path, destPath);
         setExplorerClipboard(null);
@@ -1591,6 +1962,7 @@ function AppContent() {
       refreshGitStatus,
       refreshWorkspaceTree,
       markSelfWrite,
+      requestFolderEdit,
     ],
   );
 
@@ -1706,8 +2078,8 @@ function AppContent() {
   );
 
   const handleCloseTab = useCallback(
-    (path: string) => {
-      if (pinnedTabPathsRef.current.has(path)) return;
+    (path: string, closePinned = false) => {
+      if (!closePinned && pinnedTabPathsRef.current.has(path)) return;
       teardownDocumentIntelligence(path);
       setOpenTabs((prev) => {
         const next = prev.filter((tab) => tab.path !== path);
@@ -1839,7 +2211,7 @@ function AppContent() {
         return false;
       }
       markSelfWrite(path);
-      setEditorNotice(formatNotice ? { id: Date.now(), message: formatNotice } : null);
+      if (formatNotice) notify('Pemformatan dilewati', 'warning', formatNotice);
       autoSavePausedRef.current.delete(path);
       setPathConflict(path, null);
       const latestText = latestContentsRef.current.get(path) ?? content;
@@ -1862,13 +2234,25 @@ function AppContent() {
       refreshGitStatus,
       setPathConflict,
       showEditorNotice,
+      notify,
     ],
   );
 
   const handleSaveTab = useCallback(
     (path: string, content: string) => {
       const previous = saveOperationsRef.current.get(path) ?? Promise.resolve(true);
-      const operation = previous.catch(() => false).then(() => performSaveTab(path, content));
+      const operation = previous.catch(() => false).then(async () => {
+        let saved = false;
+        const allowed = await requestFolderEdit(
+          parentFolderPath(path),
+          `Simpan ${path.split('/').pop() ?? path}`,
+          async () => {
+            const latest = latestContentsRef.current.get(path) ?? content;
+            saved = await performSaveTab(path, latest);
+          },
+        );
+        return allowed && saved;
+      });
       saveOperationsRef.current.set(path, operation);
       void operation.finally(() => {
         if (saveOperationsRef.current.get(path) === operation) {
@@ -1877,7 +2261,7 @@ function AppContent() {
       });
       return operation;
     },
-    [performSaveTab],
+    [performSaveTab, requestFolderEdit],
   );
 
   const scheduleAutoSave = useCallback(
@@ -1985,9 +2369,18 @@ function AppContent() {
         return;
       }
 
-      markSelfWrite(selection.path);
-      targetPathForSuppression = selection.path;
-      const saved = await saveFileAs(selection, latestContent);
+      const saveResult: { file: Awaited<ReturnType<typeof saveFileAs>> | null } = { file: null };
+      const allowed = await requestFolderEdit(
+        parentFolderPath(selection.path),
+        `Simpan salinan ${selection.path.split('/').pop() ?? selection.path}`,
+        async () => {
+          markSelfWrite(selection.path);
+          targetPathForSuppression = selection.path;
+          saveResult.file = await saveFileAs(selection, latestContent);
+        },
+      );
+      if (!allowed || !saveResult.file) return;
+      const saved = saveResult.file;
       if (workspacePathRef.current !== sourceWorkspace.path) {
         clearSelfWrite(selection.path);
         targetPathForSuppression = null;
@@ -2059,7 +2452,6 @@ function AppContent() {
         }
       }
 
-      setEditorNotice(null);
       void refreshWorkspaceTree().catch(() => {});
       void refreshGitStatus();
     } catch (error) {
@@ -2085,6 +2477,7 @@ function AppContent() {
     scheduleAutoSave,
     showEditorNotice,
     teardownDocumentIntelligence,
+    requestFolderEdit,
     workspace,
   ]);
 
@@ -2629,6 +3022,17 @@ function AppContent() {
   const activeDocumentContent = activeDocument
     ? latestContentsRef.current.get(activeDocument.path) ?? activeDocument.content
     : null;
+  const activeRunProfileStore = runProfileState.workspacePath === (workspace?.path ?? null)
+    ? runProfileState.store
+    : { profiles: [], activeProfileId: null };
+  useEffect(() => {
+    const workspacePath = workspace?.path ?? null;
+    setRunProfileState({ workspacePath, store: workspacePath ? loadRunProfileStore(workspacePath) : { profiles: [], activeProfileId: null } });
+  }, [workspace?.path]);
+  const runSuggestions = useMemo(() => {
+    const rootFiles = new Set(fileTree.filter((node) => node.kind === 'file').map((node) => node.name));
+    return suggestedRunProfiles(rootFiles.has('Cargo.toml'), rootFiles.has('package.json'));
+  }, [fileTree]);
   const hasCrLf = activeDocumentContent?.includes('\r\n') ?? false;
   const hasLf = activeDocumentContent
     ? activeDocumentContent.replace(/\r\n/g, '').includes('\n')
@@ -2936,12 +3340,13 @@ function AppContent() {
         event.ctrlKey &&
         !event.shiftKey &&
         !event.altKey &&
+        !event.metaKey &&
         key === 'w' &&
         !inTerminal
       ) {
         if (activeTabPath) {
           event.preventDefault();
-          handleCloseTab(activeTabPath);
+          handleCloseTab(activeTabPath, true);
         }
         return;
       }
@@ -3215,7 +3620,7 @@ function AppContent() {
       },
       {
         id: 'cycle-theme',
-        label: 'Preferences: Ubah Kontras (Gruvbox Medium / Gruvbox Hard)',
+        label: 'Preferences: Ubah tampilan Slate Charcoal',
         shortcut: 'Ctrl+K Ctrl+T',
         onExecute: handleCycleTheme,
       },
@@ -3247,6 +3652,69 @@ function AppContent() {
     ],
   );
 
+  const handleSaveRunProfile = useCallback((profile: RunProfile) => {
+    const workspacePath = workspace?.path;
+    if (!workspacePath) return;
+    const current = runProfileState.workspacePath === workspacePath ? runProfileState.store : { profiles: [], activeProfileId: null };
+    const next: RunProfileStore = {
+      profiles: [...current.profiles.filter((item) => item.id !== profile.id), profile],
+      activeProfileId: profile.id,
+    };
+    if (!saveRunProfileStore(workspacePath, next)) {
+      notify('Config tidak tersimpan', 'error', 'Penyimpanan browser tidak tersedia.');
+      return;
+    }
+    setRunProfileState({ workspacePath, store: next });
+    notify('Config disimpan', 'success', profile.name);
+  }, [notify, runProfileState, workspace?.path]);
+
+  const handleSelectRunProfile = useCallback((profileId: string) => {
+    const workspacePath = workspace?.path;
+    if (!workspacePath) return;
+    const current = runProfileState.workspacePath === workspacePath ? runProfileState.store : { profiles: [], activeProfileId: null };
+    const next = { ...current, activeProfileId: current.profiles.some((profile) => profile.id === profileId) ? profileId : null };
+    if (saveRunProfileStore(workspacePath, next)) setRunProfileState({ workspacePath, store: next });
+  }, [runProfileState, workspace?.path]);
+
+  const handleDeleteRunProfile = useCallback((profileId: string) => {
+    const workspacePath = workspace?.path;
+    if (!workspacePath) return;
+    const current = runProfileState.workspacePath === workspacePath ? runProfileState.store : { profiles: [], activeProfileId: null };
+    const profiles = current.profiles.filter((profile) => profile.id !== profileId);
+    const next: RunProfileStore = { profiles, activeProfileId: current.activeProfileId === profileId ? profiles[0]?.id ?? null : current.activeProfileId };
+    if (!saveRunProfileStore(workspacePath, next)) {
+      notify('Config tidak dapat dihapus', 'error', 'Penyimpanan browser tidak tersedia.');
+      return;
+    }
+    setRunProfileState({ workspacePath, store: next });
+    notify('Config dihapus', 'info');
+  }, [notify, runProfileState, workspace?.path]);
+
+  const handleRunProfile = useCallback((profile: RunProfile) => {
+    if (!workspace) {
+      notify('Workspace belum dibuka', 'warning', 'Buka folder proyek sebelum menjalankan Config.');
+      return;
+    }
+    if (!isSafeRunCwd(profile.cwdMode)) {
+      notify('Folder kerja tidak valid', 'error', 'Gunakan subfolder relatif tanpa ..');
+      return;
+    }
+    const command = buildRunCommand(workspace.path, profile);
+    if (!command) {
+      notify('Folder kerja tidak valid', 'error', 'Gunakan subfolder relatif tanpa ..');
+      return;
+    }
+    terminalRequestSequenceRef.current += 1;
+    setTerminalCommandRequest({ id: terminalRequestSequenceRef.current, command, focusTerminal: profile.openTerminalOnRun });
+    setBottomPanelTab('terminal');
+    setIsBottomPanelOpen(true);
+  }, [notify, workspace]);
+
+  const requestHtmlPreview = useCallback((action: 'split' | 'full' | 'refresh' | 'editor') => {
+    if (!activeTabPath) return;
+    setHtmlPreviewRequest({ id: Date.now() + Math.floor(Math.random() * 1000), path: activeTabPath, action });
+  }, [activeTabPath]);
+
   return (
     <div className={`app-shell ${isMaximized ? 'is-maximized' : ''}`}>
       <TitleBar
@@ -3256,7 +3724,23 @@ function AppContent() {
         isMaximized={isMaximized}
         isSideBarOpen={isSideBarOpen}
         isBottomPanelOpen={isBottomPanelOpen}
-        themePreference={themePreference}
+        isSettingsOpen={isSettingsOpen}
+        activeFileName={activeDocument?.name ?? null}
+        workspacePath={workspace?.path ?? null}
+        diagnosticCount={diagnosticCounts.errors + diagnosticCounts.warnings}
+        runProfiles={activeRunProfileStore.profiles}
+        activeRunProfileId={activeRunProfileStore.activeProfileId}
+        runSuggestions={runSuggestions}
+        onToggleSettings={handleToggleSettings}
+        onOpenProblems={() => { setBottomPanelTab('problems'); setIsBottomPanelOpen(true); }}
+        onRefreshWorkspace={() => { void refreshWorkspaceTree().then(() => refreshGitStatus()).catch((error: unknown) => notify(error instanceof Error ? error.message : 'Workspace tidak dapat dimuat ulang.', 'error')); }}
+        onSelectRunProfile={handleSelectRunProfile}
+        onSaveRunProfile={handleSaveRunProfile}
+        onDeleteRunProfile={handleDeleteRunProfile}
+        onRunProfile={handleRunProfile}
+        onHtmlPreviewRequest={requestHtmlPreview}
+        terminalActivities={terminalActivities}
+        agentTurns={agentTurns}
         onOpenWorkspace={() => void handleOpenWorkspace()}
         onNewFile={() => handleTriggerCreate('file')}
         onNewFolder={() => handleTriggerCreate('directory')}
@@ -3273,14 +3757,34 @@ function AppContent() {
         onOpenCommandPalette={() => setIsPaletteOpen(true)}
         onOpenRecentProjects={() => setIsRecentProjectsOpen(true)}
         onCycleTheme={handleCycleTheme}
+        onRetryActivity={(taskId) => {
+          const task = terminalActivities.find((item) => item.taskId === taskId);
+          if (task?.source === 'internal_pty') {
+            setIsBottomPanelOpen(true);
+            setBottomPanelTab('terminal');
+            setTerminalFocusSessionId(task.sessionId);
+            setTerminalFocusNonce((nonce) => nonce + 1);
+          }
+          void retryTerminalActivity(taskId).catch((error: unknown) => {
+            notify(error instanceof Error ? error.message : 'Perintah tidak dapat diulang dengan aman.', 'warning');
+          });
+        }}
+        onFocusTerminal={(sessionId) => {
+          setIsBottomPanelOpen(true);
+          setBottomPanelTab('terminal');
+          setTerminalFocusSessionId(sessionId);
+          setTerminalFocusNonce((nonce) => nonce + 1);
+        }}
+        onUnavailableActivity={() => notify('Perintah ini tidak dapat diulang dengan aman dari StudioHook.', 'info')}
       />
 
-      <div className="workbench-body">
+      <div className="workbench-body" style={{ '--sidebar-width': `${sidebarWidth}px` } as CSSProperties}>
         <ActivityBar
           activeModule={activeModule}
           isSideBarOpen={isSideBarOpen}
           isBottomPanelOpen={isBottomPanelOpen}
           isSettingsOpen={isSettingsOpen}
+          isCommandPaletteOpen={isPaletteOpen}
           splitOrientation={splitOrientation}
           gitChangeCount={gitChangeCount}
           onSelectModule={handleSelectActivityModule}
@@ -3313,6 +3817,7 @@ function AppContent() {
                 void handleJumpToLocation(filePath, line, column)
               }
               onReplaceCompleted={handleReplaceCompleted}
+              onAuthorizeEdit={requestFolderEdit}
             />
           ) : activeModule === 'git' ? (
             <GitPanel
@@ -3325,6 +3830,7 @@ function AppContent() {
               onSelectFile={(path) => void handleOpenFile(path)}
               onRefreshWorkspace={refreshWorkspaceTree}
               onFilesModified={handleGitFilesModified}
+              onAuthorizeEdit={requestFolderEdit}
               onNotify={notify}
             />
           ) : (
@@ -3360,6 +3866,7 @@ function AppContent() {
               onOpenInTerminal={handleOpenInTerminal}
               onFindInFolder={handleFindInFolder}
               onOpenContainingFolder={handleOpenContainingFolder}
+              onResizeWidth={setSidebarWidth}
             />
           )
         ) : null}
@@ -3380,6 +3887,7 @@ function AppContent() {
               tabs={openTabs}
               pinnedTabPaths={pinnedTabPaths}
               activeTabPath={activeTabPath}
+              htmlPreviewRequest={htmlPreviewRequest}
               skipEditorFocusPath={skipEditorFocusPath}
               themePreference={themePreference}
               editorSettings={settings.editor}
@@ -3398,13 +3906,9 @@ function AppContent() {
               symbols={activeSymbols}
               jumpTarget={jumpTarget}
               actionRequest={editorActionRequest}
-              editorNotice={editorNotice}
               pathMigrations={pathMigrations}
               sessionRestore={sessionRestore}
               onSessionPositionsChange={handleSessionPositionsChange}
-              onDismissEditorNotice={(id) =>
-                setEditorNotice((current) => (current?.id === id ? null : current))
-              }
               onSelectTab={setActiveTabPath}
               onCloseTab={handleCloseTab}
               onTogglePinTab={handleTogglePinTab}
@@ -3446,6 +3950,8 @@ function AppContent() {
                 onChangeSaveMode={handleSaveModeChange}
                 onSaveSettings={handleSaveSettings}
                 onClose={() => setIsSettingsOpen(false)}
+                trustedFolders={trustedFolderPaths}
+                onRevokeTrustedFolder={revokeTrustedFolder}
               />
             </div>
           ) : null}
@@ -3520,7 +4026,10 @@ function AppContent() {
               activeFilePath={activeTabPath}
               lspStatus={activeLspStatus}
               commandRequest={terminalCommandRequest}
+              onCommandSent={(id) => setTerminalCommandRequest((current) => current?.id === id ? null : current)}
+              onCommandError={(message) => notify('Perintah terminal gagal', 'error', message)}
               terminalFocusNonce={terminalFocusNonce}
+              terminalFocusSessionId={terminalFocusSessionId}
               onSelectTab={setBottomPanelTab}
               onSelectDiagnostic={(filePath, line, column) =>
                 void handleJumpToLocation(filePath, line, column)
@@ -3535,6 +4044,7 @@ function AppContent() {
 
       <StatusBar
         workspaceName={workspace ? workspace.name : null}
+        activeFilePath={activeDocument?.path ?? null}
         gitBranch={activeGitBranch}
         gitChangeCount={gitChangeCount}
         sessionType={runtimeEnv.sessionType}
@@ -3566,6 +4076,43 @@ function AppContent() {
         actions={paletteActions}
         onClose={() => setIsPaletteOpen(false)}
       />
+
+      {folderEditGate ? (
+        <AgentGate
+          title={folderEditGate.title}
+          description={folderEditGate.description}
+          decision={folderEditDecision}
+          defaultScope="once"
+          reversible
+          surfaceColor="var(--surface-sidebar)"
+          color="var(--gb-fg)"
+          folderColor="var(--gb-yellow)"
+          width={500}
+          radius={24}
+          duration={280}
+          onDecision={handleFolderEditDecision}
+          onClose={closeFolderEditGate}
+        />
+      ) : null}
+
+      {workspaceTrustGate ? (
+        <AgentGate
+          title="Percayai folder ini?"
+          description={`Folder ${workspaceTrustGate.name} belum dipercaya.`}
+          trustFolderName={workspaceTrustGate.name}
+          trustFolderPath={workspaceTrustGate.path}
+          defaultScope="once"
+          reversible={false}
+          surfaceColor="#2f2e32"
+          color="#e6e4e8"
+          folderColor="#dfc28c"
+          width={460}
+          radius={24}
+          duration={180}
+          onDecision={handleWorkspaceTrustDecision}
+          onClose={closeWorkspaceTrustGate}
+        />
+      ) : null}
 
       {symbolPickerMode ? <SymbolPicker
         mode={symbolPickerMode}

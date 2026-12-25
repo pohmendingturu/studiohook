@@ -2,6 +2,9 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   acceptCompletion,
   autocompletion,
+  closeBrackets,
+  closeBracketsKeymap,
+  completionKeymap,
   Completion,
   CompletionContext,
   CompletionResult,
@@ -15,8 +18,13 @@ import { json, jsonParseLinter } from '@codemirror/lang-json';
 import { markdown } from '@codemirror/lang-markdown';
 import { rust } from '@codemirror/lang-rust';
 import {
+  bracketMatching,
+  defaultHighlightStyle,
   foldAll,
+  foldGutter,
+  foldKeymap,
   HighlightStyle,
+  indentOnInput,
   indentUnit,
   LanguageDescription,
   StreamLanguage,
@@ -25,7 +33,7 @@ import {
   unfoldAll,
 } from '@codemirror/language';
 import { languages } from '@codemirror/language-data';
-import { Diagnostic, forceLinting, lintGutter, linter } from '@codemirror/lint';
+import { Diagnostic, forceLinting, lintGutter, lintKeymap, linter } from '@codemirror/lint';
 import {
   ChangeSpec,
   Compartment,
@@ -40,23 +48,31 @@ import {
 } from '@codemirror/state';
 import {
   EditorView,
+  crosshairCursor,
+  drawSelection,
+  dropCursor,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  highlightSpecialChars,
   hoverTooltip,
   keymap,
+  lineNumbers,
+  rectangularSelection,
   showTooltip,
   Tooltip,
   ViewUpdate,
-  ViewPlugin,
 } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
-import { basicSetup } from 'codemirror';
-import { closeSearchPanel, findNext, findPrevious, getSearchQuery, openSearchPanel, replaceAll, replaceNext, searchKeymap } from '@codemirror/search';
+import { findNext, findPrevious, getSearchQuery, highlightSelectionMatches, replaceAll, replaceNext, search, SearchQuery, setSearchQuery } from '@codemirror/search';
+import { defaultKeymap, history, historyKeymap, undo } from '@codemirror/commands';
 import { Braces, ChevronRight, Command, FilePlus2, FolderOpen, Pin, Save, Server, Settings, Terminal, PanelLeft, X } from 'lucide-react';
 import studiohookLogo from '../assets/studiohook-logo.svg';
 import MetallicPaint from './MetallicPaint';
-import GradientWaves from './GradientWaves';
+import Dither from './Dither';
 import {
   AppSettings,
   DocumentSymbolNode,
+  ImageFileData,
   lspCompletion,
   lspDefinition,
   LspDiagnosticItem,
@@ -69,10 +85,16 @@ import {
 } from '../lib/ipc';
 import { GruvboxFileIcon } from './GruvboxFileIcon';
 import { ExternalDiffModal } from './ExternalDiffModal';
+import ImagePreview from './ImagePreview';
+import { HtmlPreview, type HtmlPreviewMode } from './HtmlPreview';
+import JellyRadio from './JellyRadio';
 import { SaveMode } from './SideBar';
 import { ThemePreference } from './TitleBar';
 import { CompletionDatum, getEmmetCompletions, getLanguageCompletions, getMarkupAttributeCompletions, normalizeSnippetTemplate } from '../lib/completionData';
 import { autoRenameTag } from '../lib/autoRenameTag';
+import { envKeyRevealExtension } from '../lib/envKeyRevealExtension';
+import { isEnvironmentFile, maskSensitiveEnvLine } from '../lib/envSecrets';
+import RewriteDiff from './RewriteDiff';
 
 export interface OpenDocumentTab {
   path: string;
@@ -80,6 +102,7 @@ export interface OpenDocumentTab {
   language: string;
   content: string;
   isDirty: boolean;
+  imagePreview?: ImageFileData;
 }
 
 export type EditorFileConflict =
@@ -116,6 +139,7 @@ interface EditorAreaProps {
   tabs: OpenDocumentTab[];
   pinnedTabPaths: ReadonlySet<string>;
   activeTabPath: string | null;
+  htmlPreviewRequest?: { id: number; path: string; action: 'split' | 'full' | 'refresh' | 'editor' } | null;
   skipEditorFocusPath?: string | null;
   themePreference: ThemePreference;
   editorSettings: AppSettings['editor'];
@@ -133,7 +157,6 @@ interface EditorAreaProps {
   symbols: DocumentSymbolNode[];
   jumpTarget: EditorJumpTarget | null;
   actionRequest?: EditorActionRequest | null;
-  editorNotice: { id: number; message: string } | null;
   pathMigrations: {
     migrations: Array<{
       fromPath: string;
@@ -148,7 +171,6 @@ interface EditorAreaProps {
     nonce: number;
   } | null;
   onSessionPositionsChange: (positions: WorkspaceSessionTab[]) => void;
-  onDismissEditorNotice: (id: number) => void;
   onSelectTab: (path: string) => void;
   onCloseTab: (path: string) => void;
   onTogglePinTab: (path: string) => void;
@@ -184,6 +206,73 @@ interface EditorContextMenuState {
   kind: 'editor' | 'tab';
   tabPath: string;
 }
+
+interface FindBarState {
+  open: boolean;
+  replaceOpen: boolean;
+  search: string;
+  replacement: string;
+  caseSensitive: boolean;
+  wholeWord: boolean;
+  regexp: boolean;
+}
+
+interface RewriteSummary {
+  original: string;
+  suggestion: string;
+  title: string;
+}
+
+function getFindStatus(view: EditorView | null, searchText: string): string {
+  if (!searchText || !view) return '';
+  try {
+    const query = getSearchQuery(view.state);
+    if (!query.valid) return 'Regex tidak valid';
+    let count = 0;
+    let current = 0;
+    const cursor = query.getCursor(view.state);
+    const head = view.state.selection.main.head;
+    while (count < 100_000) {
+      const match = cursor.next();
+      if (match.done) break;
+      count += 1;
+      if (!current && match.value.to >= head) current = count;
+    }
+    if (!count) return 'Tidak ada hasil';
+    return `${current || 1} dari ${count}${count === 100_000 ? '+' : ''}`;
+  } catch {
+    return 'Pola pencarian tidak valid';
+  }
+}
+
+const editorBaseSetup: Extension = [
+  lineNumbers(),
+  highlightActiveLineGutter(),
+  highlightSpecialChars(),
+  history(),
+  foldGutter(),
+  drawSelection(),
+  dropCursor(),
+  EditorState.allowMultipleSelections.of(true),
+  indentOnInput(),
+  syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+  bracketMatching(),
+  closeBrackets(),
+  autocompletion(),
+  rectangularSelection(),
+  crosshairCursor(),
+  highlightActiveLine(),
+  search(),
+  highlightSelectionMatches(),
+  keymap.of([
+    ...closeBracketsKeymap,
+    ...defaultKeymap,
+    ...historyKeymap,
+    ...foldKeymap,
+    ...completionKeymap,
+    ...lintKeymap,
+  ]),
+];
 
 interface ResolvedLanguageExtension {
   extension: Extension;
@@ -548,24 +637,24 @@ function outdentSelectionCommand(view: EditorView): boolean {
 }
 
 const gruvboxHighlightStyle = HighlightStyle.define([
-  { tag: [tags.keyword, tags.operatorKeyword, tags.controlKeyword], color: 'var(--gb-red)' },
+  { tag: [tags.keyword, tags.operatorKeyword, tags.controlKeyword], color: 'var(--gb-orange-warm)' },
   {
     tag: [tags.function(tags.variableName), tags.function(tags.propertyName)],
-    color: 'var(--gb-green)',
+    color: 'var(--gb-blue)',
   },
-  { tag: [tags.typeName, tags.className, tags.namespace], color: 'var(--gb-yellow)' },
+  { tag: [tags.typeName, tags.className, tags.namespace], color: 'var(--gb-blue)' },
   { tag: [tags.string, tags.special(tags.string)], color: 'var(--gb-green)' },
-  { tag: [tags.number, tags.bool, tags.atom], color: 'var(--gb-purple)' },
+  { tag: [tags.number, tags.bool, tags.atom], color: 'var(--gb-yellow)' },
   { tag: [tags.variableName], color: 'var(--gb-fg)' },
-  { tag: [tags.definition(tags.variableName), tags.propertyName], color: 'var(--gb-blue)' },
+  { tag: [tags.definition(tags.variableName), tags.propertyName], color: 'var(--gb-yellow)' },
   { tag: [tags.operator, tags.punctuation], color: 'var(--gb-orange-warm)' },
   {
     tag: [tags.comment, tags.lineComment, tags.blockComment],
     color: 'var(--gb-fg-muted)',
   },
-  { tag: [tags.heading], color: 'var(--gb-green)', fontWeight: '600' },
+  { tag: [tags.heading], color: 'var(--gb-purple)', fontWeight: '600' },
   { tag: [tags.tagName], color: 'var(--gb-orange-warm)' },
-  { tag: [tags.attributeName], color: 'var(--gb-yellow)' },
+  { tag: [tags.attributeName, tags.meta], color: 'var(--gb-purple)' },
 ]);
 
 function getStaticLanguageExtension(fileName: string): Extension | null {
@@ -765,11 +854,13 @@ function EditorMinimap({
   activePath,
   diagnostics,
   refreshRef,
+  maskSecrets,
 }: {
   view: EditorView | null;
   activePath: string | null;
   diagnostics: LspDiagnosticItem[];
   refreshRef: { current: (() => void) | null };
+  maskSecrets: boolean;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -823,7 +914,8 @@ function EditorMinimap({
       context.font = `${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
       context.textBaseline = 'top';
       for (let lineNumber = firstVisibleLine; lineNumber <= lastVisibleLine; lineNumber += 1) {
-        const text = doc.line(lineNumber).text.trim();
+        const sourceLine = doc.line(lineNumber).text;
+        const text = (maskSecrets && activePath ? maskSensitiveEnvLine(sourceLine, activePath) : sourceLine).trim();
         if (!text) continue;
         const y = (lineNumber - 1) * rowHeight - contentOffset;
         if (y < -rowHeight || y > rect.height) continue;
@@ -936,7 +1028,7 @@ function EditorMinimap({
       window.removeEventListener('resize', scheduleDraw);
       if (frameId !== null) window.cancelAnimationFrame(frameId);
     };
-  }, [activePath, diagnostics, refreshRef, view]);
+  }, [activePath, diagnostics, maskSecrets, refreshRef, view]);
 
   return <canvas ref={canvasRef} className="editor-minimap-canvas" aria-label="Minimap editor interaktif, klik atau seret untuk menggulir" />;
 }
@@ -949,6 +1041,7 @@ function EditorPane({
   tabs,
   pinnedTabPaths,
   activeTabPath,
+  htmlPreviewRequest,
   skipEditorFocusPath,
   themePreference,
   editorSettings,
@@ -961,11 +1054,9 @@ function EditorPane({
   symbols,
   jumpTarget,
   actionRequest,
-  editorNotice,
   pathMigrations,
   sessionRestore,
   onSessionPositionsChange,
-  onDismissEditorNotice,
   onSelectTab,
   onCloseTab,
   onTogglePinTab,
@@ -991,6 +1082,23 @@ function EditorPane({
   const [currentLine, setCurrentLine] = useState(1);
   const [minimapView, setMinimapView] = useState<EditorView | null>(null);
   const [contextMenu, setContextMenu] = useState<EditorContextMenuState | null>(null);
+  const [findBar, setFindBar] = useState<FindBarState>({ open: false, replaceOpen: false, search: '', replacement: '', caseSensitive: false, wholeWord: false, regexp: false });
+  const findBarRef = useRef(findBar);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const findFocusFrameRef = useRef<number | null>(null);
+  const [rewriteSummary, setRewriteSummary] = useState<RewriteSummary | null>(null);
+  const [svgPreviewByPath, setSvgPreviewByPath] = useState<Record<string, boolean>>({});
+  const [htmlPreviewModes, setHtmlPreviewModes] = useState<Record<string, HtmlPreviewMode | 'editor'>>({});
+  const [htmlPreviewContents, setHtmlPreviewContents] = useState<Record<string, string>>({});
+  const [htmlPreviewScripts, setHtmlPreviewScripts] = useState<Record<string, boolean>>({});
+  const [htmlPreviewLive, setHtmlPreviewLive] = useState<Record<string, boolean>>({});
+  const handledHtmlPreviewRequestRef = useRef<number | null>(null);
+  const [envRevealModes, setEnvRevealModes] = useState<Record<string, 'reveal' | 'plain'>>({});
+  const envRevealModesRef = useRef(envRevealModes);
+  envRevealModesRef.current = envRevealModes;
+  const rewriteSummaryRef = useRef<RewriteSummary | null>(null);
+  findBarRef.current = findBar;
+  rewriteSummaryRef.current = rewriteSummary;
   const isFocusedPane = !splitOrientation || activePaneId === paneId;
 
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -1009,6 +1117,7 @@ function EditorPane({
   const languageCompartmentRef = useRef(new Compartment());
   const themeCompartmentRef = useRef(new Compartment());
   const editorSettingsCompartmentRef = useRef(new Compartment());
+  const envRevealCompartmentRef = useRef(new Compartment());
   const docStatesRef = useRef(new Map<string, EditorState>());
   const savedContentsRef = useRef(new Map<string, string>());
   const scrollTopsRef = useRef(new Map<string, number>());
@@ -1050,6 +1159,114 @@ function EditorPane({
   tabsRef.current = tabs;
 
   const activeTab = tabs.find((tab) => tab.path === activeTabPath) ?? null;
+  const isBinaryImageTab = Boolean(activeTab?.imagePreview);
+  const isSvgTab = Boolean(activeTab && !activeTab.imagePreview && /\.svg$/i.test(activeTab.name));
+  const isHtmlTab = Boolean(activeTab && /\.html?$/i.test(activeTab.name));
+  const htmlPreviewMode = activeTab ? htmlPreviewModes[activeTab.path] ?? 'editor' : 'editor';
+  const showHtmlPreview = isHtmlTab && htmlPreviewMode !== 'editor';
+  const isEnvTab = Boolean(activeTab && isEnvironmentFile(activeTab.path));
+  const envRevealEnabled = isEnvTab && envRevealModes[activeTabPath ?? ''] !== 'plain';
+  const showSvgPreview = isSvgTab && svgPreviewByPath[activeTabPath ?? ''] !== false;
+
+  useEffect(() => {
+    if (!htmlPreviewRequest || !activeTab || htmlPreviewRequest.path !== activeTab.path || handledHtmlPreviewRequestRef.current === htmlPreviewRequest.id) return;
+    handledHtmlPreviewRequestRef.current = htmlPreviewRequest.id;
+    const snapshot = viewRef.current?.state.doc.toString() ?? activeTab.content;
+    setHtmlPreviewContents((previous) => ({ ...previous, [activeTab.path]: snapshot }));
+    if (htmlPreviewRequest.action === 'split' || htmlPreviewRequest.action === 'full') {
+      const requestedMode: HtmlPreviewMode = htmlPreviewRequest.action === 'split' ? 'split' : 'full';
+      setHtmlPreviewModes((previous) => ({ ...previous, [activeTab.path]: requestedMode }));
+    } else if (htmlPreviewRequest.action === 'editor') {
+      setHtmlPreviewModes((previous) => ({ ...previous, [activeTab.path]: 'editor' }));
+    } else if (htmlPreviewMode === 'editor') {
+      setHtmlPreviewModes((previous) => ({ ...previous, [activeTab.path]: 'full' }));
+    }
+  }, [activeTab, htmlPreviewMode, htmlPreviewRequest]);
+
+  useEffect(() => {
+    if (!activeTab || !isHtmlTab || !showHtmlPreview || !htmlPreviewLive[activeTab.path]) return;
+    const path = activeTab.path;
+    const timer = window.setTimeout(() => {
+      setHtmlPreviewContents((previous) => ({ ...previous, [path]: viewRef.current?.state.doc.toString() ?? activeTab.content }));
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [activeTab?.content, activeTab?.path, htmlPreviewLive, isHtmlTab, showHtmlPreview]);
+
+  const applyFindBar = (next: FindBarState, navigate = false) => {
+    findBarRef.current = next;
+    setFindBar(next);
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({ effects: setSearchQuery.of(new SearchQuery({
+      search: next.search,
+      replace: next.replacement,
+      caseSensitive: next.caseSensitive,
+      wholeWord: next.wholeWord,
+      regexp: next.regexp,
+    })) });
+    if (navigate && next.search) findNext(view);
+  };
+
+  const openFindBar = (view: EditorView, withReplace: boolean) => {
+    const selection = view.state.selection.main;
+    const selectedText = selection.empty ? '' : view.state.sliceDoc(selection.from, selection.to);
+    applyFindBar({
+      ...findBarRef.current,
+      open: true,
+      replaceOpen: withReplace || findBarRef.current.replaceOpen,
+      search: selectedText || findBarRef.current.search,
+    }, Boolean(selectedText));
+    if (findFocusFrameRef.current !== null) window.cancelAnimationFrame(findFocusFrameRef.current);
+    findFocusFrameRef.current = window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus({ preventScroll: true });
+      searchInputRef.current?.select();
+      findFocusFrameRef.current = null;
+    });
+  };
+
+  const closeFindBar = () => {
+    applyFindBar({ ...findBarRef.current, open: false, search: '' });
+    viewRef.current?.focus();
+  };
+
+  const closeRewriteSummary = () => {
+    rewriteSummaryRef.current = null;
+    setRewriteSummary(null);
+  };
+
+  const applyReplacement = (all: boolean) => {
+    const view = viewRef.current;
+    if (!view || !findBarRef.current.search) return;
+    const before = view.state.doc.toString();
+    const count = (() => {
+      try {
+        const query = getSearchQuery(view.state);
+        if (!query.valid) return 0;
+        const cursor = query.getCursor(view.state);
+        let total = 0;
+        let match = cursor.next();
+        while (!match.done && total < 100_000) { total += 1; match = cursor.next(); }
+        return total;
+      } catch { return 0; }
+    })();
+    if (!count) return;
+    const replaced = all ? replaceAll(view) : replaceNext(view);
+    if (!replaced) return;
+    const after = view.state.doc.toString();
+    if (before === after) return;
+    const replacedCount = all ? count : 1;
+    setRewriteSummary({
+      original: findBarRef.current.search,
+      suggestion: findBarRef.current.replacement,
+      title: `${replacedCount} kecocokan ${replacedCount === 1 ? 'diganti' : 'diganti'}`,
+    });
+  };
+
+  const undoReplacement = () => {
+    const view = viewRef.current;
+    if (view) undo(view);
+    closeRewriteSummary();
+  };
 
   useEffect(() => {
     if (externalDiff?.path === activeTabPath) {
@@ -1108,21 +1325,6 @@ function EditorPane({
     });
     callbacksRef.current.onSessionPositionsChange(positions);
   };
-
-  const editorNoticeBanner = editorNotice ? (
-    <section className="editor-notice-banner" role="alert" aria-live="assertive">
-      <span>{editorNotice.message}</span>
-      <button
-        type="button"
-        className="editor-notice-dismiss"
-        onClick={() => onDismissEditorNotice(editorNotice.id)}
-        aria-label="Tutup pesan editor"
-        title="Tutup pesan"
-      >
-        <X size={15} />
-      </button>
-    </section>
-  ) : null;
 
   const buildLspExtensions = (): Extension[] => {
     const htmlEmmetCompletionSource = (
@@ -1262,14 +1464,9 @@ function EditorPane({
 
     const editorShortcutKeymap = Prec.high(
       keymap.of([
-        ...searchKeymap,
-        { key: 'Mod-f', run: openSearchPanel },
-        { key: 'Mod-h', run(view) { openSearchPanel(view); view.dom.parentElement?.querySelector<HTMLInputElement>('.cm-search input[name="replace"]')?.focus(); return true; } },
-        { key: 'Enter', run: findNext, scope: 'search-panel' },
-        { key: 'Shift-Enter', run: findPrevious, scope: 'search-panel' },
-        { key: 'Escape', run: closeSearchPanel, scope: 'editor search-panel' },
-        { key: 'Mod-Alt-Enter', run: replaceAll, scope: 'search-panel' },
-        { key: 'Mod-Enter', run: replaceNext, scope: 'search-panel' },
+        { key: 'Mod-f', run(view) { openFindBar(view, false); return true; } },
+        { key: 'Mod-h', run(view) { openFindBar(view, true); return true; } },
+        { key: 'Escape', run() { if (!findBarRef.current.open) return false; closeFindBar(); return true; } },
         {
           key: 'Tab',
           run(view) {
@@ -1405,31 +1602,6 @@ function EditorPane({
     });
 
     return [
-      ViewPlugin.fromClass(class {
-        update(update: ViewUpdate) {
-          const panel = update.view.dom.parentElement?.querySelector<HTMLElement>('.cm-search');
-          if (!panel) return;
-          let counter = panel.querySelector<HTMLElement>('.cm-search-count');
-          if (!counter) {
-            counter = document.createElement('span');
-            counter.className = 'cm-search-count';
-            counter.setAttribute('aria-live', 'polite');
-            panel.append(counter);
-          }
-          try {
-            const query = getSearchQuery(update.state);
-            if (!query.search) { counter.textContent = '0 hasil'; return; }
-            if (!query.valid) { counter.textContent = 'Regex tidak valid'; return; }
-            let count = 0;
-            const cursor = query.getCursor(update.state);
-            let match = cursor.next();
-            while (!match.done && count < 100_000) { count += 1; match = cursor.next(); }
-            counter.textContent = `${count}${count === 100_000 ? '+' : ''} hasil`;
-          } catch {
-            counter.textContent = 'Pola pencarian tidak valid';
-          }
-        }
-      }),
       editorShortcutKeymap,
       localLevelZeroLinter,
       lspHoverTooltipField,
@@ -1452,6 +1624,10 @@ function EditorPane({
       docStatesRef.current.set(path, update.state);
 
       if (update.docChanged) {
+        if (rewriteSummaryRef.current) {
+          rewriteSummaryRef.current = null;
+          setRewriteSummary(null);
+        }
         const text = update.state.doc.toString();
         const baseline = savedContentsRef.current.get(path) ?? '';
         callbacksRef.current.onDirtyChange(path, text !== baseline);
@@ -1574,7 +1750,7 @@ function EditorPane({
       state: EditorState.create({
         doc: '',
         extensions: [
-          basicSetup,
+          editorBaseSetup,
           lintGutter(),
           ...buildLspExtensions(),
           languageCompartment.of([]),
@@ -1582,6 +1758,7 @@ function EditorPane({
           editorSettingsCompartment.of(
             getEditorSettingsExtension(editorSettings, ''),
           ),
+          envRevealCompartmentRef.current.of([]),
           buildUpdateListener(),
         ],
       }),
@@ -1592,11 +1769,13 @@ function EditorPane({
     setMinimapView(view);
 
     return () => {
+      if (findFocusFrameRef.current !== null) window.cancelAnimationFrame(findFocusFrameRef.current);
+      findFocusFrameRef.current = null;
       view.destroy();
       viewRef.current = null;
       setMinimapView(null);
     };
-  }, [activeTab === null]);
+  }, [activeTab === null || isBinaryImageTab || showSvgPreview]);
 
   useEffect(() => {
     if (
@@ -1613,6 +1792,7 @@ function EditorPane({
     restoreScrollInteractedRef.current.clear();
 
     for (const tab of tabs) {
+      if (tab.imagePreview) continue;
       const savedPosition = sessionRestore.session.tabs.find(
         (candidate) => candidate.path === tab.path,
       );
@@ -1625,13 +1805,16 @@ function EditorPane({
         EditorState.create({
           doc: tab.content,
           extensions: [
-            basicSetup,
+            editorBaseSetup,
             lintGutter(),
             ...buildLspExtensions(),
             languageCompartmentRef.current.of(extension),
             themeCompartmentRef.current.of(getThemeExtension()),
             editorSettingsCompartmentRef.current.of(
               getEditorSettingsExtension(editorSettings, tab.name),
+            ),
+            envRevealCompartmentRef.current.of(
+              envKeyRevealExtension(tab.path, isEnvironmentFile(tab.path), editorSettings.fontSize),
             ),
             buildUpdateListener(),
           ],
@@ -1671,7 +1854,7 @@ function EditorPane({
 
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || !activeTab) return;
+    if (!view || !activeTab || isBinaryImageTab || showSvgPreview) return;
 
     const targetPath = activeTab.path;
     const targetName = activeTab.name;
@@ -1692,13 +1875,16 @@ function EditorPane({
       nextState = EditorState.create({
         doc: activeTab.content,
         extensions: [
-          basicSetup,
+          editorBaseSetup,
           lintGutter(),
           ...buildLspExtensions(),
           languageCompartment.of(initialLanguageExt),
           themeCompartment.of(getThemeExtension()),
           editorSettingsCompartment.of(
             getEditorSettingsExtension(editorSettings, targetName),
+          ),
+          envRevealCompartmentRef.current.of(
+              envKeyRevealExtension(targetPath, isEnvironmentFile(targetPath) && envRevealModesRef.current[targetPath] !== 'plain', editorSettings.fontSize),
           ),
           buildUpdateListener(),
         ],
@@ -1714,6 +1900,9 @@ function EditorPane({
         themeCompartment.reconfigure(getThemeExtension()),
         editorSettingsCompartment.reconfigure(
           getEditorSettingsExtension(editorSettings, targetName),
+        ),
+        envRevealCompartmentRef.current.reconfigure(
+          envKeyRevealExtension(targetPath, isEnvironmentFile(targetPath) && envRevealModesRef.current[targetPath] !== 'plain', editorSettings.fontSize),
         ),
       ],
     });
@@ -1754,7 +1943,7 @@ function EditorPane({
     return () => {
       cancelled = true;
     };
-  }, [activeTab?.path]);
+  }, [activeTab?.path, isBinaryImageTab, showSvgPreview]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -1927,11 +2116,26 @@ function EditorPane({
     const view = viewRef.current;
     if (!view || !activeTab) return;
     view.dispatch({
-      effects: editorSettingsCompartmentRef.current.reconfigure(
-        getEditorSettingsExtension(editorSettings, activeTab.name),
-      ),
+      effects: [
+        editorSettingsCompartmentRef.current.reconfigure(
+          getEditorSettingsExtension(editorSettings, activeTab.name),
+        ),
+        envRevealCompartmentRef.current.reconfigure(
+          envKeyRevealExtension(activeTab.path, isEnvironmentFile(activeTab.path) && envRevealModesRef.current[activeTab.path] !== 'plain', editorSettings.fontSize),
+        ),
+      ],
     });
   }, [editorSettings, activeTab]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !activeTab) return;
+    view.dispatch({
+      effects: envRevealCompartmentRef.current.reconfigure(
+        envKeyRevealExtension(activeTab.path, isEnvironmentFile(activeTab.path) && envRevealEnabled, editorSettings.fontSize),
+      ),
+    });
+  }, [activeTab?.path, envRevealEnabled, editorSettings.fontSize]);
 
   useEffect(() => {
     if (!isFocusedPane) return;
@@ -2078,27 +2282,27 @@ function EditorPane({
   if (!activeTab) {
     return (
       <main className="editor-area">
-        {editorNoticeBanner}
         <div className="editor-welcome">
-          <GradientWaves
-            horizonColor="#611511"
-            waveColor="#B62602"
-            crestColor="#FCB42C"
-            backgroundColor="transparent"
-            quality="medium"
-            speed={0.35}
-            amplitude={2.2}
-            relief={0.9}
-            lightAngle={120}
-            grain={0.12}
-            mouseInteraction
-            swellOnClick
-            opacity={1}
-            brightness={1}
-          />
+          <div className="welcome-dither-background" aria-hidden="true">
+            <Dither
+              palette={['#262528', '#2b292d', '#302e33', '#36343a', '#3d3b42']}
+              clickRipple
+              contrast={0.85}
+              ditherMode="bayer"
+              intro
+              enableMouseInteraction
+              mouseEffect="erase"
+              mouseRadius={0.3}
+              pixelSize={2}
+              trail={0.5}
+              waveAmplitude={0.35}
+              waveFrequency={3}
+              waveSpeed={0.03}
+            />
+          </div>
           <div className="welcome-layout">
             <header className="welcome-header">
-              <div className="welcome-logo" aria-hidden="true"><MetallicPaint imageSrc={studiohookLogo} color="#fe8019" /></div>
+              <div className="welcome-logo" aria-hidden="true"><MetallicPaint imageSrc={studiohookLogo} color="#c9c7cf" speed={0.7} scale={0.72} mouseTilt={0.08} intro /></div>
               <div><h1>StudioHook</h1><p>Lightweight Code Editor</p></div>
             </header>
             <div className="welcome-columns">
@@ -2131,7 +2335,20 @@ function EditorPane({
   const pathSegments = activeTab.path.split('/');
 
   return (
-    <main className="editor-area">
+    <main
+      className="editor-area"
+      onKeyDownCapture={(event) => {
+        const key = event.key.toLowerCase();
+        if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey || (key !== 'f' && key !== 'h')) return;
+        const target = event.target instanceof HTMLElement ? event.target : null;
+        if (!target?.closest('.cm-editor, .editor-find-overlay')) return;
+        const view = viewRef.current;
+        if (!view) return;
+        event.preventDefault();
+        event.stopPropagation();
+        openFindBar(view, key === 'h');
+      }}
+    >
       <div className="editor-tabs">
         <div
           className={`editor-tabs-list${isDraggingTabs ? ' is-dragging' : ''}`}
@@ -2280,17 +2497,51 @@ function EditorPane({
           <span className="breadcrumb-sep">
             <ChevronRight size={13} />
           </span>
-          <span className="breadcrumb-symbol">
-            <Braces size={13} />
-            <span>
-              {enclosingSymbols.length > 0
-                ? `${enclosingSymbols.join(' › ')} (Ln ${currentLine})`
-                : `line ${currentLine}`}
+          {!isBinaryImageTab && !showSvgPreview ? (
+            <span className="breadcrumb-symbol">
+              <Braces size={13} />
+              <span>
+                {enclosingSymbols.length > 0
+                  ? `${enclosingSymbols.join(' › ')} (Ln ${currentLine})`
+                  : `line ${currentLine}`}
+              </span>
             </span>
-          </span>
+          ) : null}
         </div>
 
         <div className="breadcrumb-actions">
+          {isEnvTab && activeTab ? (
+            <JellyRadio
+              className="env-reveal-mode-control"
+              ariaLabel="Mode tampilan rahasia berkas lingkungan"
+              size="sm"
+              value={envRevealEnabled ? 'reveal' : 'plain'}
+              items={[
+                { value: 'reveal', label: 'Key Reveal' },
+                { value: 'plain', label: 'Teks Biasa' },
+              ]}
+              onChange={(mode) => setEnvRevealModes((previous) => ({
+                ...previous,
+                [activeTab.path]: mode === 'plain' ? 'plain' : 'reveal',
+              }))}
+            />
+          ) : null}
+          {isSvgTab ? (
+            <div className="image-view-mode" role="group" aria-label="Mode berkas SVG">
+              <button
+                type="button"
+                className={showSvgPreview ? 'is-active' : ''}
+                aria-pressed={showSvgPreview}
+                onClick={() => setSvgPreviewByPath((previous) => ({ ...previous, [activeTab.path]: true }))}
+              >Pratinjau Gambar</button>
+              <button
+                type="button"
+                className={!showSvgPreview ? 'is-active' : ''}
+                aria-pressed={!showSvgPreview}
+                onClick={() => setSvgPreviewByPath((previous) => ({ ...previous, [activeTab.path]: false }))}
+              >Editor Kode</button>
+            </div>
+          ) : null}
           {activeTab.isDirty ? (
             <button
               type="button"
@@ -2314,7 +2565,6 @@ function EditorPane({
         </div>
       </div>
 
-      {editorNoticeBanner}
 
       {conflict ? (
         <section
@@ -2402,8 +2652,19 @@ function EditorPane({
         </section>
       ) : null}
 
+      {isBinaryImageTab && activeTab.imagePreview ? (
+        <ImagePreview
+          fileName={activeTab.name}
+          mimeType={activeTab.imagePreview.mimeType}
+          base64={activeTab.imagePreview.base64}
+          sizeBytes={activeTab.imagePreview.sizeBytes}
+        />
+      ) : showSvgPreview ? (
+        <ImagePreview fileName={activeTab.name} svgContent={activeTab.content} />
+      ) : (
+      <div className={`editor-content-wrapper${showHtmlPreview ? ` has-html-preview is-${htmlPreviewMode}` : ''}`}>
       <div
-        className="editor-surface"
+        className={`editor-surface${showHtmlPreview && htmlPreviewMode === 'full' ? ' is-html-preview-hidden' : ''}`}
         onContextMenu={(event) => {
           event.preventDefault();
           setContextMenu({
@@ -2422,9 +2683,93 @@ function EditorPane({
             activePath={activeTab.path}
             diagnostics={diagnostics.filter((item) => item.filePath === activeTab.path)}
             refreshRef={minimapRefreshRef}
+            maskSecrets={envRevealEnabled}
           />
         </div>
+        {findBar.open ? (
+          <section className="editor-find-overlay" role="search" aria-label="Cari dan ganti di berkas aktif">
+            <div className="editor-find-row">
+              <button
+                type="button"
+                className="editor-find-icon-btn editor-find-expand"
+                aria-label={findBar.replaceOpen ? 'Sembunyikan baris Ganti' : 'Tampilkan baris Ganti'}
+                title={findBar.replaceOpen ? 'Sembunyikan Ganti' : 'Tampilkan Ganti'}
+                aria-expanded={findBar.replaceOpen}
+                onClick={() => applyFindBar({ ...findBarRef.current, replaceOpen: !findBarRef.current.replaceOpen })}
+              ><ChevronRight size={14} aria-hidden="true" /></button>
+              <input
+                ref={searchInputRef}
+                className="editor-find-input"
+                value={findBar.search}
+                placeholder="Cari..."
+                aria-label="Cari teks"
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => applyFindBar({ ...findBarRef.current, search: event.currentTarget.value }, true)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') { event.preventDefault(); closeFindBar(); }
+                  else if (event.key === 'Enter') { event.preventDefault(); const view = viewRef.current; if (view) (event.shiftKey ? findPrevious : findNext)(view); }
+                }}
+              />
+              <button type="button" className={`editor-find-toggle${findBar.caseSensitive ? ' is-active' : ''}`} aria-label="Cocokkan huruf besar/kecil" title="Cocokkan huruf besar/kecil" aria-pressed={findBar.caseSensitive} onClick={() => applyFindBar({ ...findBarRef.current, caseSensitive: !findBarRef.current.caseSensitive }, true)}>Aa</button>
+              <button type="button" className={`editor-find-toggle${findBar.wholeWord ? ' is-active' : ''}`} aria-label="Cari seluruh kata" title="Cari seluruh kata" aria-pressed={findBar.wholeWord} onClick={() => applyFindBar({ ...findBarRef.current, wholeWord: !findBarRef.current.wholeWord }, true)}>ab</button>
+              <button type="button" className={`editor-find-toggle${findBar.regexp ? ' is-active' : ''}`} aria-label="Gunakan regex" title="Gunakan regex" aria-pressed={findBar.regexp} onClick={() => applyFindBar({ ...findBarRef.current, regexp: !findBarRef.current.regexp }, true)}>.&#42;</button>
+              <span className="editor-find-count" role="status" aria-live="polite">{getFindStatus(viewRef.current, findBar.search) || 'Masukkan teks'}</span>
+              <button type="button" className="editor-find-icon-btn" aria-label="Cari sebelumnya" title="Sebelumnya" onClick={() => { if (viewRef.current) findPrevious(viewRef.current); }}>↑</button>
+              <button type="button" className="editor-find-icon-btn" aria-label="Cari berikutnya" title="Berikutnya" onClick={() => { if (viewRef.current) findNext(viewRef.current); }}>↓</button>
+              <button type="button" className="editor-find-icon-btn editor-find-close" aria-label="Tutup pencarian" title="Tutup (Esc)" onClick={closeFindBar}>×</button>
+            </div>
+            {findBar.replaceOpen ? (
+              <div className="editor-find-row editor-replace-row">
+                <span className="editor-find-indent" aria-hidden="true" />
+                <input
+                  className="editor-find-input"
+                  value={findBar.replacement}
+                  placeholder="Ganti dengan..."
+                  aria-label="Ganti dengan"
+                  autoComplete="off"
+                  onChange={(event) => applyFindBar({ ...findBarRef.current, replacement: event.currentTarget.value })}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Escape') { event.preventDefault(); closeFindBar(); }
+                    else if (event.key === 'Enter') { event.preventDefault(); applyReplacement(event.shiftKey); }
+                  }}
+                />
+                <button type="button" className="editor-find-action" disabled={!findBar.search} onClick={() => applyReplacement(false)}>Ganti</button>
+                <button type="button" className="editor-find-action" disabled={!findBar.search} onClick={() => applyReplacement(true)}>Ganti Semua</button>
+              </div>
+            ) : null}
+          </section>
+        ) : null}
+        {rewriteSummary ? (
+          <RewriteDiff
+            original={rewriteSummary.original}
+            suggestion={rewriteSummary.suggestion}
+            title={rewriteSummary.title}
+            surfaceColor="var(--surface-elevated)"
+            color="var(--gb-fg)"
+            addedColor="var(--gb-green)"
+            removedColor="var(--gb-red)"
+            radius={16}
+            fontSize={13}
+            strikeThrough
+            onUndo={undoReplacement}
+            onClose={closeRewriteSummary}
+          />
+        ) : null}
       </div>
+      {showHtmlPreview ? <HtmlPreview
+        content={htmlPreviewContents[activeTab.path] ?? activeTab.content}
+        mode={htmlPreviewMode as HtmlPreviewMode}
+        allowScripts={htmlPreviewScripts[activeTab.path] ?? false}
+        live={htmlPreviewLive[activeTab.path] ?? false}
+        onModeChange={(mode) => setHtmlPreviewModes((previous) => ({ ...previous, [activeTab.path]: mode }))}
+        onToggleScripts={() => setHtmlPreviewScripts((previous) => ({ ...previous, [activeTab.path]: !(previous[activeTab.path] ?? false) }))}
+        onToggleLive={() => setHtmlPreviewLive((previous) => ({ ...previous, [activeTab.path]: !(previous[activeTab.path] ?? false) }))}
+        onRefresh={() => setHtmlPreviewContents((previous) => ({ ...previous, [activeTab.path]: viewRef.current?.state.doc.toString() ?? activeTab.content }))}
+        onClose={() => setHtmlPreviewModes((previous) => ({ ...previous, [activeTab.path]: 'editor' }))}
+      /> : null}
+      </div>
+      )}
 
       {contextMenu ? (
         <div

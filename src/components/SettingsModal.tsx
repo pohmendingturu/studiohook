@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { LoaderCircle, RefreshCw, X } from 'lucide-react';
 import { AppSettings, listLspServers, LspServerAvailability } from '../lib/ipc';
 import type { SaveMode } from './SideBar';
+import SquishSwitch from './SquishSwitch';
+import GlideSelect from './GlideSelect';
+import ScrubField from './ScrubField';
+import JellyRadio from './JellyRadio';
 
 interface SettingsModalProps {
   settings: AppSettings;
@@ -9,6 +13,8 @@ interface SettingsModalProps {
   onChangeSaveMode: (mode: SaveMode) => void;
   onSaveSettings: (settings: AppSettings) => Promise<void>;
   onClose: () => void;
+  trustedFolders: readonly string[];
+  onRevokeTrustedFolder: (path: string) => void;
 }
 
 function getErrorMessage(error: unknown): string {
@@ -29,6 +35,8 @@ export function SettingsModal({
   onChangeSaveMode,
   onSaveSettings,
   onClose,
+  trustedFolders,
+  onRevokeTrustedFolder,
 }: SettingsModalProps) {
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -66,6 +74,20 @@ export function SettingsModal({
     };
   }, []);
 
+  const setEditorFontSize = (fontSize: number) => setDraft((current) =>
+    current.editor.fontSize === fontSize ? current : {
+      ...current,
+      editor: { ...current.editor, fontSize },
+    },
+  );
+
+  const setTerminalFontSize = (fontSize: number) => setDraft((current) =>
+    current.terminal.fontSize === fontSize ? current : {
+      ...current,
+      terminal: { ...current.terminal, fontSize },
+    },
+  );
+
   useEffect(() => {
     const previouslyFocused = document.activeElement;
     closeButtonRef.current?.focus();
@@ -90,6 +112,7 @@ export function SettingsModal({
     try {
       await onSaveSettings(draft);
       setStatusMessage('Pengaturan diterapkan.');
+      onClose();
     } catch (error: unknown) {
       setErrorMessage(getErrorMessage(error));
     }
@@ -141,43 +164,54 @@ export function SettingsModal({
         <div className="settings-page-content">
           <section className="settings-modal-section" id="settings-section-appearance">
             <h3>Tampilan &amp; Penyimpanan</h3>
-            <label className="settings-modal-field">
+            <div className="settings-modal-field">
               <span>Tema warna</span>
-              <select
-                aria-label="Tema warna"
+              <GlideSelect
+                ariaLabel="Tema warna"
                 value={draft.theme}
-                onChange={(event) => updateTheme(event.currentTarget.value)}
-              >
-                <option value="gruvbox-medium">Gruvbox Medium</option>
-                <option value="gruvbox-hard">Gruvbox Hard</option>
-              </select>
-            </label>
+                options={[
+                  { value: 'gruvbox-medium', label: 'Slate Charcoal' },
+                  { value: 'gruvbox-hard', label: 'Slate Charcoal (Varian)' },
+                ]}
+                onChange={updateTheme}
+                surfaceColor="var(--surface-sidebar)"
+                highlightColor="var(--surface-hover)"
+                textColor="var(--gb-fg)"
+                accentColor="var(--gb-fg-bright)"
+                size="md"
+                radius={10}
+                menuWidth={200}
+                popDuration={160}
+                glideDuration={180}
+              />
+            </div>
             <div className="settings-modal-field settings-modal-save-mode">
               <span>Mode Simpan Berkas</span>
-              <div
+              <JellyRadio
                 className="save-mode-control"
-                role="radiogroup"
-                aria-label="Mode Simpan Berkas"
-              >
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={saveMode === 'manual'}
-                  className={`save-mode-option ${saveMode === 'manual' ? 'is-active' : ''}`}
-                  onClick={() => onChangeSaveMode('manual')}
-                >
-                  Save Manual
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={saveMode === 'afterDelay'}
-                  className={`save-mode-option ${saveMode === 'afterDelay' ? 'is-active' : ''}`}
-                  onClick={() => onChangeSaveMode('afterDelay')}
-                >
-                  Auto Save
-                </button>
-              </div>
+                ariaLabel="Mode Simpan Berkas"
+                value={saveMode}
+                items={[
+                  { value: 'manual', label: 'Save Manual' },
+                  { value: 'afterDelay', label: 'Auto Save' },
+                ]}
+                onChange={(value) => {
+                  if (value === 'manual' || value === 'afterDelay') onChangeSaveMode(value);
+                }}
+                chipColor="var(--surface-sidebar)"
+                activeColor="var(--surface-hover)"
+                textColor="var(--gb-fg-muted)"
+                activeTextColor="var(--gb-fg)"
+                size="md"
+                radius={999}
+                gap={6}
+                swell={0.08}
+                barge={4}
+                shrink={0.03}
+                jelly={0.8}
+                bounce={0.22}
+                stagger={18}
+              />
             </div>
             <p className="settings-modal-help">
               {saveMode === 'afterDelay'
@@ -188,117 +222,86 @@ export function SettingsModal({
 
           <section className="settings-modal-section" id="settings-section-editor">
             <h3>Editor</h3>
-            <label className="settings-modal-field">
+            <div className="settings-modal-field">
               <span>Ukuran font (13–28 px)</span>
-              <input
-                type="number"
+              <ScrubField
                 min={13}
                 max={28}
-                step={0.5}
+                step={1}
                 value={draft.editor.fontSize}
-                aria-label="Ukuran font editor"
-                onChange={(event) => {
-                  const fontSize = Number(event.currentTarget.value);
-                  setDraft((current) => ({
-                    ...current,
-                    editor: { ...current.editor, fontSize },
-                  }));
-                }}
+                ariaLabel="Ukuran font editor"
+                suffix="px"
+                size="md"
+                showFill
+                showDelta
+                sensitivity={4}
+                accent="var(--gb-fg)"
+                chipColor="var(--surface-sidebar)"
+                onChange={setEditorFontSize}
+                onCommit={setEditorFontSize}
               />
-            </label>
-            <label className="settings-modal-field">
-              <span>Keluarga font</span>
-              <input
-                type="text"
-                maxLength={64}
-                value={draft.editor.fontFamily}
-                aria-label="Keluarga font editor"
-                onChange={(event) => {
-                  const fontFamily = event.currentTarget.value;
-                  setDraft((current) => ({
-                    ...current,
-                    editor: { ...current.editor, fontFamily },
-                  }));
-                }}
-              />
-            </label>
-            <label className="settings-modal-check">
-              <input
-                type="checkbox"
-                checked={draft.editor.ligatures}
-                onChange={(event) => {
-                  const ligatures = event.currentTarget.checked;
-                  setDraft((current) => ({
-                    ...current,
-                    editor: { ...current.editor, ligatures },
-                  }));
-                }}
-              />
-              <span>Ligatur</span>
-            </label>
-            <label className="settings-modal-field">
+            </div>
+            <SquishSwitch
+              className="settings-modal-check"
+              checked={draft.editor.ligatures}
+              label="Ligatur"
+              onChange={(ligatures) => setDraft((current) => ({
+                ...current,
+                editor: { ...current.editor, ligatures },
+              }))}
+            />
+            <div className="settings-modal-field">
               <span>Ukuran tab</span>
-              <select
-                aria-label="Ukuran tab editor"
-                value={draft.editor.tabSize}
-                onChange={(event) => {
-                  const tabSize = Number(event.currentTarget.value);
-                  setDraft((current) => ({
-                    ...current,
-                    editor: { ...current.editor, tabSize },
-                  }));
-                }}
-              >
-                {Array.from({ length: 8 }, (_, index) => index + 1).map((size) => (
-                  <option key={size} value={size}>
-                    {size} spasi
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="settings-modal-check">
-              <input
-                type="checkbox"
-                checked={draft.editor.wordWrap}
-                onChange={(event) => {
-                  const wordWrap = event.currentTarget.checked;
-                  setDraft((current) => ({
-                    ...current,
-                    editor: { ...current.editor, wordWrap },
-                  }));
-                }}
+              <GlideSelect
+                ariaLabel="Ukuran tab editor"
+                value={String(draft.editor.tabSize)}
+                options={Array.from({ length: 8 }, (_, index) => index + 1).map((tabSize) => ({
+                  value: String(tabSize),
+                  label: `${tabSize} spasi`,
+                }))}
+                onChange={(value) => setDraft((current) => ({
+                  ...current,
+                  editor: { ...current.editor, tabSize: Number(value) },
+                }))}
+                surfaceColor="var(--surface-sidebar)"
+                highlightColor="var(--surface-hover)"
+                textColor="var(--gb-fg)"
+                accentColor="var(--gb-fg-bright)"
+                size="md"
+                radius={10}
+                menuWidth={200}
+                popDuration={160}
+                glideDuration={180}
               />
-              <span>Bungkus baris</span>
-            </label>
-            <label className="settings-modal-check">
-              <input
-                type="checkbox"
-                checked={draft.editor.autoRenameTag}
-                onChange={(event) => {
-                  const autoRenameTag = event.currentTarget.checked;
-                  setDraft((current) => ({
-                    ...current,
-                    editor: { ...current.editor, autoRenameTag },
-                  }));
-                }}
-              />
-              <span>Auto Rename Tag (HTML, JSX, XML)</span>
-            </label>
-            <label className="settings-modal-check">
-              <input
-                type="checkbox"
-                checked={draft.editor.formatOnSave}
-                aria-label="Aktifkan Format on Save"
-                onChange={(event) => {
-                  const formatOnSave = event.currentTarget.checked;
-                  setDraft((current) => ({
-                    ...current,
-                    editor: { ...current.editor, formatOnSave },
-                  }));
-                }}
-              />
-              <span>Format on Save</span>
-            </label>
+            </div>
+            <SquishSwitch
+              className="settings-modal-check"
+              checked={draft.editor.wordWrap}
+              label="Bungkus baris"
+              onChange={(wordWrap) => setDraft((current) => ({
+                ...current,
+                editor: { ...current.editor, wordWrap },
+              }))}
+            />
+            <SquishSwitch
+              className="settings-modal-check"
+              checked={draft.editor.autoRenameTag}
+              label="Auto Rename Tag (HTML, JSX, XML)"
+              onChange={(autoRenameTag) => setDraft((current) => ({
+                ...current,
+                editor: { ...current.editor, autoRenameTag },
+              }))}
+            />
+            <SquishSwitch
+              className="settings-modal-check"
+              checked={draft.editor.formatOnSave}
+              label="Format on Save"
+              ariaLabel="Aktifkan Format on Save"
+              onChange={(formatOnSave) => setDraft((current) => ({
+                ...current,
+                editor: { ...current.editor, formatOnSave },
+              }))}
+            />
           </section>
 
           <section className="settings-modal-section" id="settings-section-lsp">
@@ -330,38 +333,49 @@ export function SettingsModal({
 
           <section className="settings-modal-section">
             <h3>Terminal</h3>
-            <label className="settings-modal-field">
+            <div className="settings-modal-field">
               <span>Ukuran font (13–28 px)</span>
-              <input
-                type="number"
+              <ScrubField
                 min={13}
                 max={28}
-                step={0.5}
+                step={1}
                 value={draft.terminal.fontSize}
-                aria-label="Ukuran font terminal"
-                onChange={(event) => {
-                  const fontSize = Number(event.currentTarget.value);
-                  setDraft((current) => ({
-                    ...current,
-                    terminal: { ...current.terminal, fontSize },
-                  }));
-                }}
+                ariaLabel="Ukuran font terminal"
+                suffix="px"
+                size="md"
+                showFill
+                showDelta
+                sensitivity={4}
+                accent="var(--gb-fg)"
+                chipColor="var(--surface-sidebar)"
+                onChange={setTerminalFontSize}
+                onCommit={setTerminalFontSize}
               />
-            </label>
-            <label className="settings-modal-field">
+            </div>
+            <div className="settings-modal-field">
               <span>Shell</span>
-              <select
-                aria-label="Shell terminal"
+              <GlideSelect
+                ariaLabel="Shell terminal"
                 value={draft.terminal.shell}
-                onChange={(event) => updateShell(event.currentTarget.value)}
-              >
-                <option value="default">Default</option>
-                <option value="bash">Bash</option>
-                <option value="zsh">Zsh</option>
-                <option value="fish">Fish</option>
-                <option value="sh">sh</option>
-              </select>
-            </label>
+                options={[
+                  { value: 'default', label: 'Default' },
+                  { value: 'bash', label: 'Bash' },
+                  { value: 'zsh', label: 'Zsh' },
+                  { value: 'fish', label: 'Fish' },
+                  { value: 'sh', label: 'sh' },
+                ]}
+                onChange={updateShell}
+                surfaceColor="var(--surface-sidebar)"
+                highlightColor="var(--surface-hover)"
+                textColor="var(--gb-fg)"
+                accentColor="var(--gb-fg-bright)"
+                size="md"
+                radius={10}
+                menuWidth={200}
+                popDuration={160}
+                glideDuration={180}
+              />
+            </div>
             <p className="settings-modal-help">
               Shell baru digunakan setelah terminal dimulai ulang.
             </p>
@@ -369,23 +383,33 @@ export function SettingsModal({
 
           <section className="settings-modal-section">
             <h3>Workspace</h3>
-            <label className="settings-modal-check">
-              <input
-                type="checkbox"
-                checked={draft.workspace.restoreLastProject}
-                onChange={(event) => {
-                  const restoreLastProject = event.currentTarget.checked;
-                  setDraft((current) => ({
-                    ...current,
-                    workspace: { ...current.workspace, restoreLastProject },
-                  }));
-                }}
-              />
-              <span>Ingat proyek terakhir</span>
-            </label>
+            <SquishSwitch
+              className="settings-modal-check"
+              checked={draft.workspace.restoreLastProject}
+              label="Ingat proyek terakhir"
+              onChange={(restoreLastProject) => setDraft((current) => ({
+                ...current,
+                workspace: { ...current.workspace, restoreLastProject },
+              }))}
+            />
             <p className="settings-modal-help">
               Pilihan ini tersimpan untuk penggunaan fitur pemulihan nanti.
             </p>
+            <div className="settings-trusted-folders">
+              <h4>Folder Tepercaya</h4>
+              {trustedFolders.length > 0 ? (
+                <ul aria-label="Daftar folder tepercaya">
+                  {trustedFolders.map((path) => (
+                    <li key={path}>
+                      <code title={path}>{path}</code>
+                      <button type="button" onClick={() => onRevokeTrustedFolder(path)} aria-label={`Cabut kepercayaan folder ${path}`}>
+                        Cabut
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : <p className="settings-modal-help">Belum ada folder tepercaya.</p>}
+            </div>
           </section>
 
           <p className="settings-modal-location">

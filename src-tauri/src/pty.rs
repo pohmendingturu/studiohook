@@ -1,4 +1,5 @@
 use crate::settings::ShellPreference;
+use crate::terminal_activity::Osc133Parser;
 use crate::workspace::{AppState, CommandError};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
@@ -33,6 +34,7 @@ pub fn kill_pty_session(state: &AppState) {
         let _ = session.child.kill();
         let _ = session.child.wait();
     }
+    state.activity.clear_ptys();
 }
 
 #[tauri::command]
@@ -47,6 +49,7 @@ pub fn kill_pty(
         .sessions
         .remove(&terminal_id);
     if let Some(mut session) = session {
+        state.activity.unregister_pty(&terminal_id);
         drop(session.writer);
         drop(session.master);
         let _ = session.child.kill();
@@ -201,6 +204,7 @@ pub fn spawn_pty(
         .slave
         .spawn_command(cmd)
         .map_err(|_| CommandError::new("PTY_ERROR", "Gagal menjalankan shell terminal."))?;
+    let process_id = child.process_id();
 
     drop(pair.slave);
 
@@ -228,11 +232,16 @@ pub fn spawn_pty(
             },
         );
     }
+    if let Some(pid) = process_id {
+        state.activity.register_pty(terminal_id.clone(), pid);
+    }
 
     let event_terminal_id = terminal_id.clone();
+    let activity = state.activity.handle();
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut pending_utf8: Vec<u8> = Vec::new();
+        let mut osc133 = Osc133Parser::default();
 
         loop {
             match reader.read(&mut buf) {
@@ -251,6 +260,7 @@ pub fn spawn_pty(
                     break;
                 }
                 Ok(n) => {
+                    activity.observe_pty_output(&app, &event_terminal_id, &mut osc133, &buf[..n]);
                     pending_utf8.extend_from_slice(&buf[..n]);
                     match std::str::from_utf8(&pending_utf8) {
                         Ok(valid) => {
@@ -320,6 +330,48 @@ pub fn write_pty(
 
     let _ = writer.flush();
     Ok(())
+}
+
+pub(crate) fn write_activity_retry(
+    state: &AppState,
+    terminal_id: &str,
+    command: &str,
+) -> Result<(), CommandError> {
+    if command.is_empty()
+        || command.len() > 8192
+        || command.contains('\n')
+        || command.contains('\r')
+    {
+        return Err(CommandError::new(
+            "ACTIVITY_NOT_RETRYABLE",
+            "Perintah ini tidak dapat diulang dengan aman dari StudioHook.",
+        ));
+    }
+    let writer = state
+        .pty
+        .lock()
+        .map_err(|_| CommandError::new("STATE_LOCK_ERROR", "Gagal mengakses sesi PTY."))?
+        .sessions
+        .get(terminal_id)
+        .map(|session| session.writer.clone())
+        .ok_or_else(|| CommandError::new("PTY_NOT_RUNNING", "Sesi terminal asal sudah ditutup."))?;
+    let mut writer = writer
+        .lock()
+        .map_err(|_| CommandError::new("STATE_LOCK_ERROR", "Gagal mengakses writer PTY."))?;
+    writer
+        .write_all(format!("{command}\n").as_bytes())
+        .map_err(|_| {
+            CommandError::new(
+                "PTY_WRITE_ERROR",
+                "Gagal mengirim perintah ke terminal asal.",
+            )
+        })?;
+    writer.flush().map_err(|_| {
+        CommandError::new(
+            "PTY_WRITE_ERROR",
+            "Gagal mengirim perintah ke terminal asal.",
+        )
+    })
 }
 
 #[tauri::command]

@@ -1,0 +1,30 @@
+.jelly-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--jr-gap);
+  padding: 0;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--jr-text);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.jelly-radio[data-disabled] { opacity: .68; }
+.jelly-radio__chip { position: relative; display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; margin: 0; padding: 0; border: 0; border-radius: var(--jr-radius); background: transparent; color: inherit; font: inherit; cursor: pointer; transform: translateX(var(--jr-offset)) scale(var(--jr-shrink)); transition: transform 180ms cubic-bezier(.2, .78, .25, 1) var(--jr-delay); }
+.jelly-radio__chip:disabled { cursor: not-allowed; opacity: .55; }
+.jelly-radio__chip[data-on='true'] { transform: translateX(0) scale(1); }
+.jelly-radio__skin { position: relative; display: inline-flex; min-width: max-content; align-items: center; justify-content: center; height: var(--jr-height); padding: 0 var(--jr-padding); border: 1px solid transparent; border-radius: var(--jr-radius); background: var(--jr-chip); color: var(--jr-text); font-family: inherit; font-size: var(--jr-font-size); font-weight: 500; line-height: 1; white-space: nowrap; transition: background-color 160ms ease-out, color 160ms ease-out, border-color 160ms ease-out; }
+.jelly-radio__chip[data-on='true'] .jelly-radio__skin { border-color: var(--jr-active); background: var(--jr-active); color: var(--jr-active-text); }
+.jelly-radio__chip:not(:disabled):not([data-on='true']):hover .jelly-radio__skin { border-color: var(--gb-bg3); background: var(--gb-bg1); }
+.jelly-radio__chip:focus-visible { outline: none; }
+.jelly-radio__chip:focus-visible .jelly-radio__skin { outline: 2px solid var(--gb-fg-bright); outline-offset: 2px; }
+.jelly-radio__chip:active:not(:disabled) .jelly-radio__skin { transform: scale(.98); }
+
+@media (prefers-reduced-motion: reduce) {
+  .jelly-radio__chip, .jelly-radio__skin { transition-duration: 1ms; transition-delay: 0ms; }
+  .jelly-radio__chip:active:not(:disabled) .jelly-radio__skin { transform: none; }
+}

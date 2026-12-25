@@ -1,0 +1,61 @@
+.run-config-menu {
+  position: absolute;
+  z-index: 150;
+  top: calc(100% + 7px);
+  right: 0;
+  width: min(360px, calc(100vw - 20px));
+  max-height: min(72vh, 620px);
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--surface-sidebar);
+  color: var(--gb-fg);
+  box-shadow: 0 12px 30px rgb(0 0 0 / 32%);
+}
+.run-config-menu__header,
+.run-config-menu__footer,
+.run-config-menu__actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+}
+.run-config-menu__header { padding: 2px 3px 8px; border-bottom: 1px solid var(--border-color); }
+.run-config-menu__header span { color: var(--gb-fg-muted); font-variant-numeric: tabular-nums; }
+.run-config-list { display: grid; gap: 3px; padding: 7px 0; }
+.run-config-row { display: grid; grid-template-columns: minmax(0, 1fr) 28px 28px; align-items: center; gap: 3px; border-radius: 7px; }
+.run-config-row.is-active { background: var(--surface-hover); }
+.run-config-row__select { min-width: 0; display: grid; gap: 2px; padding: 6px 8px; border-radius: 6px; background: transparent; text-align: left; }
+.run-config-row__select strong,
+.run-config-row__select code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-config-row__select code,
+.run-config-suggestions code,
+.run-config-confirm code { color: var(--gb-fg-muted); font: 13px/1.4 var(--font-mono); }
+.run-config-icon { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; color: var(--gb-fg-muted); }
+.run-config-icon:hover { color: var(--gb-fg-bright); background: var(--surface-elevated); }
+.run-config-suggestions { display: grid; gap: 3px; padding: 8px 0; border-top: 1px solid var(--border-color); }
+.run-config-suggestions > strong { padding: 0 4px 3px; color: var(--gb-fg-muted); font-size: 13px; }
+.run-config-suggestions button { display: grid; gap: 2px; padding: 6px 8px; border-radius: 6px; text-align: left; }
+.run-config-suggestions button:hover { background: var(--surface-hover); }
+.run-config-empty { margin: 10px 3px; color: var(--gb-fg-muted); }
+.run-config-menu__footer { padding-top: 8px; border-top: 1px solid var(--border-color); }
+.run-config-menu__footer button,
+.run-config-menu__actions button { min-height: 30px; padding: 0 10px; border: 1px solid var(--border-color); border-radius: var(--radius-pill); background: var(--surface-elevated); color: var(--gb-fg); }
+.run-config-menu__footer button { display: inline-flex; align-items: center; gap: 5px; }
+.run-config-menu__footer .run-config-run,
+.run-config-menu__actions .is-primary { background: var(--action-bg); border-color: var(--action-bg); color: var(--action-fg); }
+.run-config-form { display: grid; gap: 8px; padding: 10px 2px; }
+.run-config-form label { display: grid; gap: 4px; color: var(--gb-fg-muted); }
+.run-config-form input:not([type='checkbox']) { width: 100%; height: 32px; padding: 0 8px; border: 1px solid var(--border-color); border-radius: 6px; background: var(--surface-editor); color: var(--gb-fg); }
+.run-config-form input:focus-visible,
+.run-config-menu button:focus-visible { outline: 2px solid var(--gb-fg-bright); outline-offset: 2px; }
+.run-config-form__check { display: flex !important; align-items: center; gap: 8px !important; color: var(--gb-fg) !important; }
+.run-config-form__check input { accent-color: var(--gb-fg-bright); }
+.run-config-error { margin: 0; color: var(--gb-red); }
+.run-config-confirm { display: grid; gap: 8px; padding: 9px; border: 1px solid var(--gb-yellow); border-radius: 7px; }
+.run-config-confirm code { overflow-wrap: anywhere; padding: 6px; border-radius: 5px; background: var(--surface-editor); color: var(--gb-fg-bright); }
+.run-config-menu button:hover:not(:disabled) { background-color: var(--surface-hover); }
+.run-config-menu .run-config-menu__footer .run-config-run:hover,
+.run-config-menu .run-config-menu__actions .is-primary:hover { background-color: var(--gb-fg); }
+@media (prefers-reduced-motion: reduce) { .run-config-menu * { transition: none; } }

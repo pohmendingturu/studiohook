@@ -45,6 +45,7 @@ interface GitPanelProps {
   onSelectFile: (filePath: string) => void;
   onRefreshWorkspace: () => Promise<void>;
   onFilesModified: (modifiedPaths: string[]) => Promise<void>;
+  onAuthorizeEdit: (folderPath: string, title: string, run: () => Promise<void>) => Promise<boolean>;
   onNotify?: (title: string, tone?: ToastTone, message?: string) => void;
 }
 
@@ -97,6 +98,7 @@ export function GitPanel({
   onSelectFile,
   onRefreshWorkspace,
   onFilesModified,
+  onAuthorizeEdit,
   onNotify,
 }: GitPanelProps) {
   const [commitMessage, setCommitMessage] = useState('');
@@ -118,7 +120,16 @@ export function GitPanel({
   useEffect(() => { void refreshHistory().catch(() => setHistory([])); }, [workspace?.path]);
   const runRemote = async (action: () => Promise<void>, label: string) => {
     setRemoteBusy(true); setFeedback(null);
-    try { await action(); await Promise.all([onRefreshStatus(), refreshBranches(), refreshHistory()]); setFeedback(`${label} selesai.`); onNotify?.(`Git ${label} selesai`, 'success'); }
+    try {
+      if (label === 'Pull') {
+        const allowed = await onAuthorizeEdit('', 'Git Pull', action);
+        if (!allowed) return;
+      } else {
+        await action();
+      }
+      await Promise.all([onRefreshStatus(), refreshBranches(), refreshHistory()]);
+      setFeedback(`${label} selesai.`); onNotify?.(`Git ${label} selesai`, 'success');
+    }
     catch (err) { const message = extractErrorMessage(err, `${label} gagal. Periksa remote, autentikasi, upstream, atau perubahan lokal.`); setFeedback(message); onNotify?.(`Git ${label} gagal`, 'error', message); }
     finally { setRemoteBusy(false); }
   };
@@ -131,7 +142,12 @@ export function GitPanel({
   }, [branchMenuOpen]);
   const runBranchAction = async (action: () => Promise<void>, message: string) => {
     setIsBusy(true); setFeedback(null);
-    try { await action(); await Promise.all([onRefreshStatus(), refreshBranches()]); setFeedback(message); }
+    try {
+      const allowed = await onAuthorizeEdit('', 'Pindah branch Git', action);
+      if (!allowed) return;
+      await Promise.all([onRefreshStatus(), refreshBranches()]);
+      setFeedback(message);
+    }
     catch (err) { setFeedback(extractErrorMessage(err, 'Operasi branch gagal. Commit atau stash perubahan lokal jika checkout terhalang.')); }
     finally { setIsBusy(false); }
   };
@@ -201,13 +217,13 @@ export function GitPanel({
     if (!pendingDiscard) return;
     const target = pendingDiscard;
     setPendingDiscard(null);
-    await runGitAction(async () => {
-      await gitDiscardFile(target.path, target.untracked);
-      await onFilesModified([target.path]);
-      if (activeDiff?.path === target.path) {
-        setActiveDiff(null);
-      }
-    }, true);
+    await onAuthorizeEdit(target.path.includes('/') ? target.path.slice(0, target.path.lastIndexOf('/')) : '', 'Buang perubahan Git', async () => {
+      await runGitAction(async () => {
+        await gitDiscardFile(target.path, target.untracked);
+        await onFilesModified([target.path]);
+        if (activeDiff?.path === target.path) setActiveDiff(null);
+      }, true);
+    });
   };
 
   const renderChangeRow = (item: GitFileChange) => {
@@ -344,7 +360,7 @@ export function GitPanel({
               type="button"
               className="primary-action-btn"
               disabled={busy}
-              onClick={() => void runGitAction(() => gitInitRepo(), true)}
+              onClick={() => void onAuthorizeEdit('', 'Inisialisasi repositori', () => runGitAction(() => gitInitRepo(), true))}
             >
               <GitBranch size={14} />
               <span>Inisialisasi Repositori</span>

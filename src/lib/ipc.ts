@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
+import { startDrag as startWaylandFileDrag, type CallbackPayload as NativeFileDragPayload } from '@vasakgroup/plugin-drag-and-drop-wayland';
 
 export interface CommandError {
   code: string;
@@ -82,6 +83,12 @@ export interface FileDocument {
   name: string;
   language: string;
   content: string;
+}
+
+export interface ImageFileData {
+  mimeType: string;
+  base64: string;
+  sizeBytes: number;
 }
 
 export interface SaveAsSelection {
@@ -366,6 +373,19 @@ export async function startWindowDragging(): Promise<void> {
   await getCurrentWindow().startDragging();
 }
 
+export async function startNativeFileDrag(
+  absolutePaths: string[],
+  onEvent?: (payload: NativeFileDragPayload) => void,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error('Drag native hanya tersedia di aplikasi desktop StudioHook.');
+  }
+  if (absolutePaths.length === 0) {
+    throw new Error('Tidak ada berkas yang dipilih untuk diseret.');
+  }
+  await startWaylandFileDrag(absolutePaths, undefined, { mode: 'copy' }, onEvent);
+}
+
 export async function minimizeWindow(): Promise<void> {
   if (!isTauriRuntime()) return;
   await getCurrentWindow().minimize();
@@ -466,6 +486,16 @@ export async function readFileContent(filePath: string): Promise<FileDocument> {
     } satisfies CommandError;
   }
   return invoke<FileDocument>('read_file_content', { filePath });
+}
+
+export async function readImageFile(filePath: string): Promise<ImageFileData> {
+  if (!isTauriRuntime()) {
+    throw {
+      code: 'WEB_PREVIEW',
+      message: 'Jalankan dengan npm run tauri dev untuk membaca gambar lokal.',
+    } satisfies CommandError;
+  }
+  return invoke<ImageFileData>('read_image_file', { filePath });
 }
 
 export async function writeFileContent(
@@ -738,6 +768,65 @@ export async function onPtyExit(callback: (event: { terminalId: string }) => voi
   return listen<{ terminalId: string }>('pty-exit', (event) => {
     callback(event.payload);
   });
+}
+
+export type TerminalActivitySource = 'internal_pty' | 'external_proc' | 'agent_hook';
+export type TerminalActivityStatus = 'running' | 'done' | 'error' | 'queued';
+export interface TerminalActivity {
+  taskId: string;
+  sessionId: string;
+  source: TerminalActivitySource;
+  agentName?: 'codex' | 'claude' | 'gemini';
+  icon: string;
+  name: string;
+  argument: string;
+  status: TerminalActivityStatus;
+  startedAtMs: number;
+  endedAtMs?: number;
+  exitCode?: number;
+  effectiveCwd: string;
+  retryable: boolean;
+}
+
+export async function getActiveTerminalActivities(activeWorkspacePath: string | null): Promise<TerminalActivity[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<TerminalActivity[]>('get_active_terminal_activities', { activeWorkspacePath });
+}
+
+export async function retryTerminalActivity(taskId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('retry_terminal_activity', { taskId });
+}
+
+export async function onTerminalActivityUpdated(callback: (activity: TerminalActivity) => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<TerminalActivity>('terminal-activity-updated', (event) => callback(event.payload));
+}
+
+export type AgentTurnStatus = 'working' | 'done' | 'error';
+export type AgentTurnSource = 'agent_hook' | 'agent_child_proc';
+export type AgentName = 'codex' | 'claude' | 'gemini' | 'aider';
+export interface AgentTurn {
+  turnKey: string;
+  agent: AgentName;
+  sessionId: string;
+  turnId?: string;
+  status: AgentTurnStatus;
+  source: AgentTurnSource;
+  effectiveCwd: string;
+  startedAtMs: number;
+  endedAtMs?: number;
+  durationMs?: number;
+}
+
+export async function getActiveAgentTurns(activeWorkspacePath: string | null): Promise<AgentTurn[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<AgentTurn[]>('get_active_agent_turns', { activeWorkspacePath });
+}
+
+export async function onAgentTurnUpdated(callback: (turn: AgentTurn) => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<AgentTurn>('agent-turn-updated', (event) => callback(event.payload));
 }
 
 export async function parseDocumentOutline(
