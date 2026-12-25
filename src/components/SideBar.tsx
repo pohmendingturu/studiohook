@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -11,8 +11,11 @@ import {
   DocumentSymbolNode,
   FileNode,
   WorkspaceRoot,
+  startNativeFileDrag,
+  writeClipboardText,
 } from '../lib/ipc';
 import { GruvboxFileIcon, GruvboxFolderIcon } from './GruvboxFileIcon';
+import { useToast } from './ToastProvider';
 
 export type SaveMode = 'manual' | 'afterDelay';
 
@@ -38,7 +41,7 @@ interface SideBarProps {
   focusNonce?: number;
   onOpenWorkspace: () => void;
   onRefreshTree: () => void;
-  onSelectFile: (filePath: string) => void;
+  onSelectFile: (filePath: string, focusEditor?: boolean) => void;
   onSelectSymbol: (line: number, column: number) => void;
   onCreateFile: (relativePath: string) => Promise<void>;
   onCreateDirectory: (relativePath: string) => Promise<void>;
@@ -49,6 +52,7 @@ interface SideBarProps {
   onOpenInTerminal: (relativeDirPath: string) => void;
   onFindInFolder: (relativeDirPath: string) => void;
   onOpenContainingFolder: (targetPath?: string) => void;
+  onResizeWidth: (width: number) => void;
 }
 
 interface ContextMenuState {
@@ -69,6 +73,28 @@ function getParentDirectory(relPath: string): string {
   return idx === -1 ? '' : relPath.slice(0, idx);
 }
 
+function dropZoneOf(target: EventTarget | null): HTMLElement | null {
+  if (!(target instanceof Element)) return null;
+  return target.closest<HTMLElement>('[data-drop-dir]');
+}
+
+type DndDiagnosticDetails = Record<string, string | number | boolean | null>;
+
+function logDnd(phase: string, details: DndDiagnosticDetails = {}): void {
+  if (import.meta.env.DEV) console.debug('[dnd]', phase, details);
+}
+
+function describeMoveError(name: string, error: unknown): string {
+  const raw = typeof error === 'string'
+    ? error
+    : error instanceof Error
+      ? error.message
+      : 'Operasi tidak berhasil.';
+  return raw.includes('ALREADY_EXISTS') || raw.toLowerCase().includes('sudah digunakan di folder tersebut')
+    ? `Nama "${name}" sudah ada di folder tujuan.`
+    : `${name}: ${raw}`;
+}
+
 function joinRelativePath(dir: string, name: string): string {
   return dir ? `${dir}/${name}` : name;
 }
@@ -82,6 +108,17 @@ function findNodeByPath(nodes: FileNode[], targetPath: string): FileNode | null 
     }
   }
   return null;
+}
+
+function isDisplayOnlyDirectory(node: FileNode | null | undefined): boolean {
+  return node?.kind === 'directory' &&
+    ['node_modules', 'dist', 'target', '.next', '__pycache__'].includes(node.name);
+}
+
+function isDisplayOnlyPlaceholder(node: FileNode, nodes: FileNode[]): boolean {
+  if (isDisplayOnlyDirectory(node)) return (node.children?.length ?? 0) === 0;
+  const parent = findNodeByPath(nodes, getParentDirectory(node.path));
+  return isDisplayOnlyDirectory(parent);
 }
 
 function flattenVisibleNodes(
@@ -148,6 +185,7 @@ export function SideBar({
   onOpenInTerminal,
   onFindInFolder,
   onOpenContainingFolder,
+  onResizeWidth,
 }: SideBarProps) {
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({
     src: true,
@@ -155,18 +193,41 @@ export function SideBar({
   const [isRootExpanded, setIsRootExpanded] = useState(true);
   const [isOutlineExpanded, setIsOutlineExpanded] = useState(true);
   const [selectedPath, setSelectedPath] = useState<string | null>(activeFilePath);
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(
+    () => new Set(activeFilePath ? [activeFilePath] : []),
+  );
+  const [anchorPath, setAnchorPath] = useState<string | null>(activeFilePath);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [inlineDraft, setInlineDraft] = useState<InlineDraftState | null>(null);
   const [pendingDeleteNode, setPendingDeleteNode] = useState<FileNode | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
+  const [dropDir, setDropDir] = useState<string | null>(null);
+  const lastDragTargetRef = useRef<string | null>(null);
 
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
   const treeContainerRef = useRef<HTMLDivElement | null>(null);
+  const draggedPathsRef = useRef<string[]>([]);
+  const dropHandledRef = useRef(false);
+  const internalDragActiveRef = useRef(false);
+  const dragPreviewNodeRef = useRef<HTMLDivElement | null>(null);
+  const dragPreviewTimerRef = useRef<number | null>(null);
+  const { notify } = useToast();
+  const copyFeedbackTimerRef = useRef<number | null>(null);
   const lastCreateRequestIdRef = useRef<number | null>(null);
+  const resizePointerRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
+
+  useEffect(() => () => {
+    if (dragPreviewTimerRef.current !== null) window.clearTimeout(dragPreviewTimerRef.current);
+    dragPreviewNodeRef.current?.remove();
+    if (copyFeedbackTimerRef.current !== null) window.clearTimeout(copyFeedbackTimerRef.current);
+  }, []);
 
   useEffect(() => {
     if (activeFilePath) {
       setSelectedPath(activeFilePath);
+      setSelectedPaths(new Set([activeFilePath]));
+      setAnchorPath(activeFilePath);
     }
   }, [activeFilePath]);
 
@@ -180,12 +241,14 @@ export function SideBar({
 
   useEffect(() => {
     if (!inlineDraft) return;
+    const draftMode = inlineDraft.mode;
+    const initialRenameName = inlineDraft.targetNode?.name ?? '';
     const timer = window.setTimeout(() => {
       const input = inlineInputRef.current;
       if (!input) return;
       input.focus();
-      if (inlineDraft.mode === 'rename') {
-        const dotIdx = inlineDraft.value.lastIndexOf('.');
+      if (draftMode === 'rename') {
+        const dotIdx = initialRenameName.lastIndexOf('.');
         if (dotIdx > 0) {
           input.setSelectionRange(0, dotIdx);
         } else {
@@ -194,23 +257,39 @@ export function SideBar({
       }
     }, 10);
     return () => window.clearTimeout(timer);
-  }, [inlineDraft]);
+  }, [inlineDraft?.mode, inlineDraft?.targetNode?.path, inlineDraft?.parentDir]);
 
   useEffect(() => {
     if (!contextMenu) return;
     const handleCloseMenu = () => setContextMenu(null);
     const handleEsc = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        event.preventDefault();
         setContextMenu(null);
       }
     };
+    const handleTreeScroll = () => setContextMenu(null);
+    const treeContainer = treeContainerRef.current;
     window.addEventListener('click', handleCloseMenu);
     window.addEventListener('keydown', handleEsc);
+    window.addEventListener('scroll', handleTreeScroll, true);
+    treeContainer?.addEventListener('scroll', handleTreeScroll, { passive: true });
     return () => {
       window.removeEventListener('click', handleCloseMenu);
       window.removeEventListener('keydown', handleEsc);
+      window.removeEventListener('scroll', handleTreeScroll, true);
+      treeContainer?.removeEventListener('scroll', handleTreeScroll);
     };
   }, [contextMenu]);
+
+  useEffect(
+    () => () => {
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+    },
+    [],
+  );
 
   const resolveTargetDirectory = (target: FileNode | null): string => {
     if (!target) {
@@ -275,18 +354,18 @@ export function SideBar({
       setFeedbackError(null);
       if (draftSnapshot.mode === 'create-file') {
         await onCreateFile(nextRelPath);
-        setSelectedPath(nextRelPath);
+        selectSinglePath(nextRelPath);
       } else if (draftSnapshot.mode === 'create-directory') {
         await onCreateDirectory(nextRelPath);
         setExpandedDirs((prev) => ({ ...prev, [nextRelPath]: true }));
-        setSelectedPath(nextRelPath);
+        selectSinglePath(nextRelPath);
       } else if (draftSnapshot.mode === 'rename' && draftSnapshot.targetNode) {
         if (nextRelPath === draftSnapshot.targetNode.path) return;
         const renamedPath = await onRenameEntry(
           draftSnapshot.targetNode.path,
           nextRelPath,
         );
-        setSelectedPath(renamedPath);
+        selectSinglePath(renamedPath);
       }
     } catch (err) {
       const msg =
@@ -299,15 +378,46 @@ export function SideBar({
 
   const copyPathToSystemClipboard = async (relPath: string, full: boolean) => {
     if (!workspace) return;
+    const relativePath = relPath.replace(/^[\\/]+/, '').replace(/[\\/]+/g, '/');
+    const workspacePath = workspace.path.replace(/[\\/]+$/, '');
     const text = full
-      ? relPath
-        ? `${workspace.path}/${relPath}`
-        : workspace.path
-      : relPath || '.';
+      ? relativePath
+        ? `${workspacePath}/${relativePath}`
+        : workspacePath
+      : relativePath || '.';
     try {
-      await navigator.clipboard.writeText(text);
+      await writeClipboardText(text);
     } catch {
-      // Abaikan jika izin clipboard ditolak lingkungan
+      setFeedbackError('Gagal menyalin path ke clipboard.');
+    }
+  };
+
+  const copySelectedPaths = async (full: boolean, fallbackPath: string) => {
+    if (!workspace) return;
+    const paths = visiblePaths.filter((path) => selectedPaths.has(path));
+    const orderedPaths = paths.length > 0 ? paths : [fallbackPath];
+    const rootPath = workspace.path.replace(/[\\/]+$/, '');
+    const copied = orderedPaths.map((path) => {
+      const relativePath = path.replace(/^[\\/]+/, '').replace(/[\\/]+/g, '/');
+      return full
+        ? relativePath ? `${rootPath}/${relativePath}` : rootPath
+        : relativePath || '.';
+    });
+
+    try {
+      await writeClipboardText(copied.join('\n'));
+      setFeedbackError(null);
+      setCopyFeedback(copied.length === 1 ? 'Path disalin.' : `${copied.length} path disalin.`);
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+      copyFeedbackTimerRef.current = window.setTimeout(() => {
+        setCopyFeedback(null);
+        copyFeedbackTimerRef.current = null;
+      }, 1800);
+    } catch {
+      setCopyFeedback(null);
+      setFeedbackError('Gagal menyalin path ke clipboard.');
     }
   };
 
@@ -322,31 +432,157 @@ export function SideBar({
     () => (isRootExpanded ? flattenVisibleNodes(fileTree, expandedDirs) : []),
     [isRootExpanded, fileTree, expandedDirs],
   );
+  const visiblePaths = useMemo(() => visibleNodes.map((node) => node.path), [visibleNodes]);
+
+  const selectAllVisiblePaths = () => {
+    const allVisible = new Set(visiblePaths);
+    setSelectedPaths(allVisible);
+    const focusedPath = selectedPath && allVisible.has(selectedPath)
+      ? selectedPath
+      : visiblePaths[0] ?? null;
+    setSelectedPath(focusedPath);
+    setAnchorPath(focusedPath);
+  };
+
+  useEffect(() => {
+    const handleExplorerSelectAll = (event: KeyboardEvent) => {
+      if (
+        !(event.ctrlKey || event.metaKey) ||
+        event.shiftKey ||
+        event.altKey ||
+        event.key.toLowerCase() !== 'a'
+      ) {
+        return;
+      }
+
+      const container = treeContainerRef.current;
+      const activeElement = document.activeElement;
+      const isEditable = (element: EventTarget | null) =>
+        element instanceof HTMLElement &&
+        Boolean(element.closest('input, textarea, [contenteditable="true"], .cm-editor, .xterm'));
+
+      if (
+        !container ||
+        !(activeElement instanceof Node) ||
+        !container.contains(activeElement) ||
+        isEditable(event.target) ||
+        isEditable(activeElement)
+      ) {
+        return;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      selectAllVisiblePaths();
+    };
+
+    window.addEventListener('keydown', handleExplorerSelectAll, true);
+    return () => window.removeEventListener('keydown', handleExplorerSelectAll, true);
+  }, [selectedPath, visiblePaths]);
+
+  const selectSinglePath = (path: string) => {
+    setSelectedPath(path);
+    setSelectedPaths(new Set([path]));
+    setAnchorPath(path);
+  };
+
+  const handleTreeItemClick = (
+    event: React.MouseEvent<HTMLButtonElement>,
+    path: string,
+    kind: FileNode['kind'],
+    canExpand = true,
+  ) => {
+    treeContainerRef.current?.focus({ preventScroll: true });
+    setSelectedPath(path);
+    if (event.shiftKey) {
+      const anchor = anchorPath ?? selectedPath ?? path;
+      const anchorIndex = visiblePaths.indexOf(anchor);
+      const targetIndex = visiblePaths.indexOf(path);
+      if (anchorIndex >= 0 && targetIndex >= 0) {
+        const start = Math.min(anchorIndex, targetIndex);
+        const end = Math.max(anchorIndex, targetIndex);
+        setSelectedPaths(new Set(visiblePaths.slice(start, end + 1)));
+      } else {
+        setSelectedPaths(new Set([path]));
+        setAnchorPath(path);
+      }
+      return;
+    }
+
+    if (event.ctrlKey) {
+      setSelectedPaths((current) => {
+        const next = new Set(current);
+        if (next.has(path)) next.delete(path);
+        else next.add(path);
+        return next;
+      });
+      setAnchorPath(path);
+      return;
+    }
+
+    setSelectedPaths(new Set([path]));
+    setAnchorPath(path);
+    if (kind === 'directory' && canExpand) toggleDirectory(path);
+    else onSelectFile(path, false);
+  };
+
+  const openItemContextMenu = (
+    event: React.MouseEvent<HTMLButtonElement>,
+    node: FileNode,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!selectedPaths.has(node.path)) selectSinglePath(node.path);
+    setContextMenu({
+      x: Math.max(8, Math.min(event.clientX, window.innerWidth - 272)),
+      y: Math.max(8, Math.min(event.clientY, window.innerHeight - 428)),
+      target: node,
+    });
+  };
 
   const handleTreeKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.shiftKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === 'a' &&
+      !(event.target instanceof HTMLElement &&
+        event.target.closest('input, textarea, [contenteditable="true"], .cm-editor, .xterm'))
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      selectAllVisiblePaths();
+      return;
+    }
+
     if (!workspace || inlineDraft) return;
 
     const currentNode = selectedPath ? findNodeByPath(fileTree, selectedPath) : null;
 
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      if (visibleNodes.length === 0) return;
-      const idx = visibleNodes.findIndex((n) => n.path === selectedPath);
-      const nextIdx = idx < 0 ? 0 : Math.min(visibleNodes.length - 1, idx + 1);
-      setSelectedPath(visibleNodes[nextIdx].path);
+      if (visiblePaths.length === 0) return;
+      const idx = visiblePaths.indexOf(selectedPath ?? '');
+      const nextIdx = idx < 0 ? 0 : Math.min(visiblePaths.length - 1, idx + 1);
+      selectSinglePath(visiblePaths[nextIdx]);
       return;
     }
 
     if (event.key === 'ArrowUp') {
       event.preventDefault();
-      if (visibleNodes.length === 0) return;
-      const idx = visibleNodes.findIndex((n) => n.path === selectedPath);
+      if (visiblePaths.length === 0) return;
+      const idx = visiblePaths.indexOf(selectedPath ?? '');
       const prevIdx = idx <= 0 ? 0 : idx - 1;
-      setSelectedPath(visibleNodes[prevIdx].path);
+      selectSinglePath(visiblePaths[prevIdx]);
       return;
     }
 
-    if (event.key === 'ArrowRight' && currentNode?.kind === 'directory') {
+    if (
+      event.key === 'ArrowRight' &&
+      currentNode?.kind === 'directory' &&
+      !isDisplayOnlyPlaceholder(currentNode, fileTree)
+    ) {
       event.preventDefault();
       if (!expandedDirs[currentNode.path]) {
         setExpandedDirs((prev) => ({ ...prev, [currentNode.path]: true }));
@@ -360,7 +596,7 @@ export function SideBar({
         setExpandedDirs((prev) => ({ ...prev, [currentNode.path]: false }));
       } else {
         const parent = getParentDirectory(currentNode.path);
-        if (parent) setSelectedPath(parent);
+        if (parent) selectSinglePath(parent);
       }
       return;
     }
@@ -368,7 +604,7 @@ export function SideBar({
     if (event.key === 'Enter' && currentNode) {
       event.preventDefault();
       if (currentNode.kind === 'directory') {
-        toggleDirectory(currentNode.path);
+        if (!isDisplayOnlyPlaceholder(currentNode, fileTree)) toggleDirectory(currentNode.path);
       } else {
         onSelectFile(currentNode.path);
       }
@@ -480,13 +716,257 @@ export function SideBar({
     }
   };
 
+  const normalizeRelativePath = (path: string) =>
+    path.replace(/\\/g, '/').split('/').filter((part) => part && part !== '.').join('/');
+
+  const pathParent = (path: string) => {
+    const normalized = normalizeRelativePath(path);
+    return normalized.slice(0, Math.max(0, normalized.lastIndexOf('/')));
+  };
+
+  const toFileUri = (absolutePath: string) => {
+    const normalized = absolutePath.replace(/\\/g, '/');
+    return `file://${normalized.split('/').map((part) => encodeURIComponent(part)).join('/')}`;
+  };
+
+  const handleEntryDragStart = (event: ReactDragEvent<HTMLButtonElement>, node: FileNode) => {
+    if (!workspace || inlineDraft) {
+      logDnd('start-cancel', { hasWorkspace: Boolean(workspace), inlineDraft: Boolean(inlineDraft) });
+      event.preventDefault();
+      return;
+    }
+    const draggedPath = normalizeRelativePath(node.path);
+    const candidates = (selectedPaths.has(draggedPath) ? [...selectedPaths] : [draggedPath])
+      .map(normalizeRelativePath)
+      .filter((path, index, paths) => path.length > 0 && paths.indexOf(path) === index);
+    const normalizedPaths = candidates.filter(
+      (path) => !candidates.some((other) => other !== path && path.startsWith(`${other}/`)),
+    );
+    draggedPathsRef.current = normalizedPaths;
+    dropHandledRef.current = false;
+    internalDragActiveRef.current = true;
+    lastDragTargetRef.current = null;
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('application/x-studiohook-path', JSON.stringify(normalizedPaths));
+    event.dataTransfer.setData(
+      'text/uri-list',
+      `${normalizedPaths.map((path) => toFileUri(`${workspace.path.replace(/\/+$/, '')}/${path}`)).join('\r\n')}\r\n`,
+    );
+    const preview = document.createElement('div');
+    preview.className = 'explorer-dnd-preview';
+    if (normalizedPaths.length > 1) {
+      const stack = document.createElement('span');
+      stack.className = 'explorer-dnd-preview__stack';
+      stack.setAttribute('aria-hidden', 'true');
+      stack.textContent = '▤';
+      const count = document.createElement('span');
+      count.className = 'explorer-dnd-preview__count';
+      count.textContent = String(normalizedPaths.length);
+      const label = document.createElement('span');
+      label.className = 'explorer-dnd-preview__label';
+      label.textContent = `${normalizedPaths.length} item`;
+      preview.append(stack, count, label);
+    } else {
+      const label = document.createElement('span');
+      label.className = 'explorer-dnd-preview__label';
+      label.textContent = node.name;
+      preview.append(label);
+    }
+    document.body.append(preview);
+    dragPreviewNodeRef.current = preview;
+    event.dataTransfer.setDragImage(preview, 18, 18);
+    if (dragPreviewTimerRef.current !== null) window.clearTimeout(dragPreviewTimerRef.current);
+    dragPreviewTimerRef.current = window.setTimeout(() => {
+      preview.remove();
+      if (dragPreviewNodeRef.current === preview) dragPreviewNodeRef.current = null;
+      dragPreviewTimerRef.current = null;
+    }, 0);
+    logDnd('start', { count: normalizedPaths.length, mode: 'internal+external-fallback' });
+  };
+
+  const handleEntryDragEnd = (event: ReactDragEvent<HTMLButtonElement>) => {
+    const wasHandled = dropHandledRef.current;
+    const hadExplorerTarget = lastDragTargetRef.current !== null;
+    if (internalDragActiveRef.current && !wasHandled && hadExplorerTarget && event.dataTransfer.dropEffect === 'none') {
+      notify(
+        'Drop tidak diterima',
+        'warning',
+        'Folder tujuan menolak pemindahan. Periksa izin folder atau konflik nama.',
+      );
+      logDnd('cancel', { reason: 'explorer-drop-not-accepted', hadExplorerTarget });
+    }
+    logDnd('end', { handled: wasHandled, hadExplorerTarget, dropEffect: event.dataTransfer.dropEffect });
+    setDropDir(null);
+    internalDragActiveRef.current = false;
+    draggedPathsRef.current = [];
+    lastDragTargetRef.current = null;
+    if (dragPreviewTimerRef.current !== null) window.clearTimeout(dragPreviewTimerRef.current);
+    dragPreviewNodeRef.current?.remove();
+    dragPreviewNodeRef.current = null;
+    dragPreviewTimerRef.current = null;
+  };
+
+  const moveEntries = async (sourcePaths: string[], targetDir: string) => {
+    const normalizedTarget = normalizeRelativePath(targetDir);
+    const uniqueSources = [...new Set(sourcePaths.map(normalizeRelativePath).filter(Boolean))];
+    const movablePaths: string[] = [];
+    let rejectedSelf = 0;
+    let rejectedDescendant = 0;
+    let alreadyAtTarget = 0;
+    for (const sourcePath of uniqueSources) {
+      if (sourcePath === normalizedTarget) {
+        rejectedSelf += 1;
+      } else if (normalizedTarget.startsWith(`${sourcePath}/`)) {
+        rejectedDescendant += 1;
+      } else if (pathParent(sourcePath) === normalizedTarget) {
+        alreadyAtTarget += 1;
+      } else {
+        movablePaths.push(sourcePath);
+      }
+    }
+    if (movablePaths.length === 0) {
+      const reason = uniqueSources.length === 0 ? 'Item yang diseret tidak ditemukan.'
+        : rejectedSelf > 0 ? 'Folder tidak dapat dipindahkan ke dirinya sendiri.'
+        : rejectedDescendant > 0 ? 'Folder tidak dapat dipindahkan ke dalam turunannya sendiri.'
+          : 'Item sudah berada di folder tujuan.';
+      logDnd('drop-rejected', { reason: uniqueSources.length === 0 ? 'empty-source' : rejectedSelf > 0 ? 'self' : rejectedDescendant > 0 ? 'descendant' : 'already-at-target', count: uniqueSources.length });
+      notify('Pemindahan dibatalkan', 'warning', reason);
+      return;
+    }
+
+    const movedPaths: string[] = [];
+    const failures: string[] = [];
+    logDnd('ipc-move-start', { count: movablePaths.length });
+    for (const sourcePath of movablePaths) {
+      const name = sourcePath.slice(sourcePath.lastIndexOf('/') + 1);
+      try {
+        const movedPath = normalizeRelativePath(
+          await onRenameEntry(sourcePath, joinRelativePath(normalizedTarget, name)),
+        );
+        if (movedPath === sourcePath) {
+          failures.push(`${name}: akses edit belum diberikan atau aksi dibatalkan.`);
+          logDnd('ipc-move', { ok: false, reason: 'cancelled-or-not-authorized' });
+          continue;
+        }
+        movedPaths.push(movedPath);
+        logDnd('ipc-move', { ok: true });
+      } catch (error) {
+        failures.push(describeMoveError(name, error));
+        logDnd('ipc-move', { ok: false, errorType: error instanceof Error ? 'Error' : typeof error });
+      }
+    }
+    if (movedPaths.length > 0) {
+      await onRefreshTree();
+      setSelectedPath(movedPaths[movedPaths.length - 1]);
+      setSelectedPaths(new Set(movedPaths));
+      setAnchorPath(movedPaths[0]);
+    }
+    if (failures.length > 0 || rejectedSelf > 0 || rejectedDescendant > 0 || alreadyAtTarget > 0) {
+      notify(
+        movedPaths.length > 0 ? 'Sebagian item gagal dipindahkan' : 'Pemindahan dibatalkan',
+        'warning',
+        [
+          ...failures.slice(0, 3),
+          rejectedSelf ? `${rejectedSelf} item ditolak: target adalah item itu sendiri.` : '',
+          rejectedDescendant ? `${rejectedDescendant} item ditolak: target berada di dalam item.` : '',
+          alreadyAtTarget ? `${alreadyAtTarget} item sudah berada di folder tujuan.` : '',
+        ].filter(Boolean).join(' · '),
+      );
+    } else if (movedPaths.length > 0) {
+      notify(
+        `${movedPaths.length} ${movedPaths.length === 1 ? 'item' : 'item'} dipindahkan`,
+        'success',
+        `Tujuan: ${normalizedTarget || 'root workspace'}`,
+      );
+    }
+  };
+
+  const handleTreeDragEnter = (event: ReactDragEvent<HTMLElement>) => {
+    if (!internalDragActiveRef.current) return;
+    const zone = dropZoneOf(event.target);
+    if (!zone || !event.currentTarget.contains(zone)) return;
+    const dir = zone.dataset.dropDir ?? '';
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = 'move';
+    if (lastDragTargetRef.current !== dir) {
+      lastDragTargetRef.current = dir;
+      setDropDir(dir);
+      logDnd('dragover', { targetChanged: true });
+    }
+  };
+
+  const handleTreeDragOver = (event: ReactDragEvent<HTMLElement>) => {
+    if (!internalDragActiveRef.current) return;
+    const zone = dropZoneOf(event.target);
+    if (!zone || !event.currentTarget.contains(zone)) return;
+    const dir = zone.dataset.dropDir ?? '';
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = 'move';
+    if (lastDragTargetRef.current !== dir) {
+      lastDragTargetRef.current = dir;
+      setDropDir(dir);
+      logDnd('dragover', { targetChanged: true });
+    }
+  };
+
+  const handleTreeDragLeave = (event: ReactDragEvent<HTMLElement>) => {
+    event.stopPropagation();
+    const zone = event.currentTarget;
+    const relatedTarget = event.relatedTarget;
+    if (relatedTarget instanceof Node && zone.contains(relatedTarget)) return;
+    const dropZone = dropZoneOf(event.target) ?? (zone.hasAttribute('data-drop-dir') ? zone : null);
+    if (!dropZone) return;
+    const dir = dropZone.dataset.dropDir ?? '';
+    setDropDir((current) => current === dir ? null : current);
+    if (lastDragTargetRef.current === dir) lastDragTargetRef.current = null;
+  };
+
+  const handleTreeDrop = (event: ReactDragEvent<HTMLElement>) => {
+    const zone = dropZoneOf(event.target);
+    if (!internalDragActiveRef.current) {
+      logDnd('drop-early-return', { reason: 'inactive', targetFound: Boolean(zone) });
+      return;
+    }
+    if (dropHandledRef.current) {
+      event.preventDefault();
+      event.stopPropagation();
+      logDnd('drop-early-return', { reason: 'already-handled', targetFound: Boolean(zone) });
+      return;
+    }
+    if (!zone || !event.currentTarget.contains(zone)) {
+      event.preventDefault();
+      event.stopPropagation();
+      dropHandledRef.current = true;
+      setDropDir(null);
+      logDnd('drop-early-return', { reason: 'target-null' });
+      notify('Drop tidak diterima', 'warning', 'Lepaskan item di atas folder atau area root Explorer.');
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const dir = zone.dataset.dropDir ?? '';
+    dropHandledRef.current = true;
+    setDropDir(null);
+    const sources = [...draggedPathsRef.current];
+    const selfDrop = sources.some((source) => source === dir);
+    const descendantDrop = sources.some((source) => dir.startsWith(`${source}/`));
+    if (selfDrop || descendantDrop) {
+      logDnd('drop-early-return', { reason: selfDrop ? 'self-drop' : 'descendant-drop', count: sources.length });
+    } else {
+      logDnd('drop', { count: sources.length, targetFound: true });
+    }
+    void moveEntries(sources, dir);
+  };
+
   const renderInlineInputRow = (depth: number) => {
     if (!inlineDraft) return null;
     const paddingLeft = 12 + depth * 14 + 18;
     return (
       <div className="tree-inline-row" style={{ paddingLeft }}>
         {inlineDraft.mode === 'create-directory' ? (
-          <GruvboxFolderIcon folderName={inlineDraft.value || 'folder'} isOpen={false} size={15} />
+          <GruvboxFolderIcon folderName={inlineDraft.value || 'folder'} isOpen={false} size={20} emblemSize={35} />
         ) : (
           <GruvboxFileIcon fileName={inlineDraft.value || 'file.txt'} size={15} />
         )}
@@ -516,7 +996,7 @@ export function SideBar({
     );
   };
 
-  const renderNodes = (nodes: FileNode[], depth = 0) => {
+  const renderNodes = (nodes: FileNode[], depth = 0, insideDisplayOnly = false) => {
     return nodes.map((node) => {
       const paddingLeft = 12 + depth * 14;
       const isRenamingThis =
@@ -529,74 +1009,77 @@ export function SideBar({
       const isCut = clipboard?.mode === 'cut' && clipboard.path === node.path;
 
       if (node.kind === 'directory') {
-        const isExpanded = Boolean(expandedDirs[node.path]);
-        const isSelected = selectedPath === node.path;
+        const displayOnlyParent = isDisplayOnlyDirectory(node);
+        const displayOnly = insideDisplayOnly || displayOnlyParent;
+        const canExpand = displayOnlyParent
+          ? (node.children?.length ?? 0) > 0
+          : !insideDisplayOnly;
+        const isExpanded = canExpand && Boolean(expandedDirs[node.path]);
+        const isSelected = selectedPaths.has(node.path);
         const isCreatingInsideThis =
           inlineDraft &&
           inlineDraft.mode !== 'rename' &&
           inlineDraft.parentDir === node.path;
 
         return (
-          <div key={node.path}>
+          <div
+            key={node.path}
+            data-drop-dir={node.path}
+            onDragEnter={handleTreeDragEnter}
+            onDragOver={handleTreeDragOver}
+            onDragLeave={handleTreeDragLeave}
+            onDrop={handleTreeDrop}
+          >
             <button
               type="button"
-              className={`tree-row ${isSelected ? 'is-selected' : ''} ${
+              draggable={!inlineDraft}
+              data-entry-path={node.path}
+              className={`tree-row ${isSelected ? 'is-selected' : ''} ${displayOnly ? 'is-display-only' : ''} ${
                 isCut ? 'is-cut' : ''
-              }`}
+              } ${dropDir === node.path ? 'is-drop-target' : ''}`}
+              aria-selected={isSelected}
+              aria-expanded={canExpand ? isExpanded : undefined}
               style={{ paddingLeft }}
-              onClick={() => {
-                setSelectedPath(node.path);
-                toggleDirectory(node.path);
-              }}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                setSelectedPath(node.path);
-                setContextMenu({
-                  x: Math.min(event.clientX, window.innerWidth - 260),
-                  y: Math.min(event.clientY, window.innerHeight - 400),
-                  target: node,
-                });
-              }}
+              title={displayOnly && !canExpand ? 'Isi folder ini tidak dimuat otomatis' : undefined}
+              onDragStart={(event) => handleEntryDragStart(event, node)}
+              onDragEnd={handleEntryDragEnd}
+              onClick={(event) => handleTreeItemClick(event, node.path, node.kind, canExpand)}
+              onContextMenu={(event) => openItemContextMenu(event, node)}
             >
-              <span className="tree-chevron">
-                {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-              </span>
-              <GruvboxFolderIcon folderName={node.name} isOpen={isExpanded} size={15} />
+              {displayOnly ? <span className="tree-chevron tree-chevron--placeholder" aria-hidden="true" /> : (
+                <span className="tree-chevron">
+                  {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                </span>
+              )}
+              <GruvboxFolderIcon folderName={node.name} isOpen={isExpanded} size={20} emblemSize={35} />
               <span className="tree-label">{node.name}</span>
             </button>
 
             {isExpanded ? (
               <>
                 {isCreatingInsideThis ? renderInlineInputRow(depth + 1) : null}
-                {node.children ? renderNodes(node.children, depth + 1) : null}
+                {node.children ? renderNodes(node.children, depth + 1, displayOnly) : null}
               </>
             ) : null}
           </div>
         );
       }
 
-      const isSelected = selectedPath === node.path;
+      const isSelected = selectedPaths.has(node.path);
       return (
         <button
           key={node.path}
           type="button"
+          draggable={!inlineDraft}
+          data-entry-path={node.path}
           className={`tree-row ${isSelected ? 'is-selected' : ''} ${isCut ? 'is-cut' : ''}`}
+          data-drop-dir={getParentDirectory(node.path)}
+          aria-selected={isSelected}
           style={{ paddingLeft: paddingLeft + 18 }}
-          onClick={() => {
-            setSelectedPath(node.path);
-            onSelectFile(node.path);
-          }}
-          onContextMenu={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            setSelectedPath(node.path);
-            setContextMenu({
-              x: Math.min(event.clientX, window.innerWidth - 260),
-              y: Math.min(event.clientY, window.innerHeight - 380),
-              target: node,
-            });
-          }}
+          onDragStart={(event) => handleEntryDragStart(event, node)}
+          onDragEnd={handleEntryDragEnd}
+          onClick={(event) => handleTreeItemClick(event, node.path, node.kind)}
+          onContextMenu={(event) => openItemContextMenu(event, node)}
         >
           <GruvboxFileIcon fileName={node.name} size={15} />
           <span className="tree-label">{node.name}</span>
@@ -633,19 +1116,82 @@ export function SideBar({
   };
 
   const contextTarget = contextMenu?.target ?? null;
+  const getNativeDragPaths = (fallbackPath: string): string[] => {
+    if (!workspace) return [];
+    const selectedVisible = visiblePaths.filter((path) => selectedPaths.has(path));
+    const candidates = (selectedVisible.includes(fallbackPath) ? selectedVisible : [fallbackPath])
+      .map(normalizeRelativePath)
+      .filter((path, index, paths) => path.length > 0 && paths.indexOf(path) === index);
+    const normalized = candidates.filter(
+      (path) => !candidates.some((other) => other !== path && path.startsWith(`${other}/`)),
+    );
+    const root = workspace.path.replace(/[\\/]+$/, '');
+    return normalized.map((path) => `${root}/${path}`);
+  };
+  const handleNativeDragPointerDown = (
+    event: ReactPointerEvent<HTMLButtonElement>,
+    fallbackPath: string,
+  ) => {
+    if (event.button !== 0) return;
+    event.stopPropagation();
+    const absolutePaths = getNativeDragPaths(fallbackPath);
+    if (absolutePaths.length === 0) {
+      notify('Tidak ada item untuk diseret', 'warning');
+      return;
+    }
+    const itemCount = absolutePaths.length;
+    void startNativeFileDrag(absolutePaths, (payload) => {
+      setContextMenu(null);
+      if (payload.result === 'Dropped') {
+        notify(
+          itemCount === 1 ? 'Berkas diserahkan' : `${itemCount} item diserahkan`,
+          'success',
+          'Aplikasi tujuan menerima operasi drag.',
+        );
+      }
+    }).catch(() => {
+      notify('Drag ke aplikasi lain gagal', 'error', 'Coba ulangi dari menu konteks Explorer.');
+    });
+  };
+  const projectName = workspace?.name ?? 'Project';
+  const projectInitials = projectName.trim().split(/[\s._-]+/).filter(Boolean).slice(0, 2).map((part) => part[0]?.toLocaleUpperCase('id') ?? '').join('').slice(0, 2) || 'PR';
+  const handleResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    resizePointerRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidth: event.currentTarget.parentElement?.getBoundingClientRect().width ?? 226,
+    };
+  };
+  const handleResizePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = resizePointerRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    onResizeWidth(Math.max(180, Math.min(420, drag.startWidth + event.clientX - drag.startX)));
+  };
+  const handleResizePointerEnd = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (resizePointerRef.current?.pointerId !== event.pointerId) return;
+    resizePointerRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+  };
 
   return (
     <aside className="sidebar" aria-label="Explorer">
       <div className="sidebar-header">
-        <span>Explorer</span>
+        <button type="button" className="sidebar-project-picker" onClick={onOpenWorkspace} title="Pilih atau buka Workspace">
+          <span className="project-initial-chip" aria-hidden="true">{projectInitials}</span>
+          <span>{projectName}</span>
+          <ChevronDown size={14} aria-hidden="true" />
+        </button>
         {workspace ? (
           <div className="sidebar-header-actions">
             <button
               type="button"
               className="icon-btn"
               onClick={() => beginCreate('file', null)}
-              aria-label="File Baru"
-              title="File Baru (Ctrl+N)"
+              aria-label="New File"
+              title="New File (Ctrl+N)"
             >
               <FilePlus size={14} />
             </button>
@@ -653,8 +1199,8 @@ export function SideBar({
               type="button"
               className="icon-btn"
               onClick={() => beginCreate('directory', null)}
-              aria-label="Folder Baru"
-              title="Folder Baru (Ctrl+Shift+N)"
+              aria-label="New Folder"
+              title="New Folder (Ctrl+Shift+N)"
             >
               <FolderPlus size={14} />
             </button>
@@ -662,8 +1208,8 @@ export function SideBar({
               type="button"
               className="icon-btn"
               onClick={onRefreshTree}
-              aria-label="Segarkan Explorer"
-              title="Segarkan Explorer"
+              aria-label="Refresh Explorer"
+              title="Refresh Explorer"
             >
               <RefreshCw size={13} />
             </button>
@@ -671,8 +1217,8 @@ export function SideBar({
               type="button"
               className="icon-btn"
               onClick={() => setExpandedDirs({})}
-              aria-label="Tutup semua folder"
-              title="Tutup Semua Folder"
+              aria-label="Collapse All"
+              title="Collapse All"
             >
               <FolderMinus size={14} />
             </button>
@@ -680,15 +1226,39 @@ export function SideBar({
         ) : null}
       </div>
 
+      <div
+        className="sidebar-resize-handle"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Ubah lebar Explorer"
+        tabIndex={0}
+        onPointerDown={handleResizePointerDown}
+        onPointerMove={handleResizePointerMove}
+        onPointerUp={handleResizePointerEnd}
+        onPointerCancel={handleResizePointerEnd}
+        onKeyDown={(event) => {
+          const width = event.currentTarget.parentElement?.getBoundingClientRect().width ?? 226;
+          if (event.key === 'ArrowLeft') onResizeWidth(Math.max(180, width - 10));
+          if (event.key === 'ArrowRight') onResizeWidth(Math.min(420, width + 10));
+        }}
+      />
+
       {workspace ? (
         <>
           <button
             type="button"
-            className="sidebar-section-header"
+            data-drop-dir=""
+            className={`sidebar-section-header${dropDir === '' ? ' is-drop-target-root' : ''}`}
             onClick={() => setIsRootExpanded((prev) => !prev)}
+            onDragEnter={handleTreeDragEnter}
+            onDragOver={handleTreeDragOver}
+            onDragLeave={handleTreeDragLeave}
+            onDrop={handleTreeDrop}
             onContextMenu={(event) => {
               event.preventDefault();
               setSelectedPath(null);
+              setSelectedPaths(new Set());
+              setAnchorPath(null);
               setContextMenu({
                 x: Math.min(event.clientX, window.innerWidth - 260),
                 y: Math.min(event.clientY, window.innerHeight - 320),
@@ -746,14 +1316,27 @@ export function SideBar({
             </div>
           ) : null}
 
+          {copyFeedback ? (
+            <div className="sidebar-copy-feedback" role="status" aria-live="polite">
+              {copyFeedback}
+            </div>
+          ) : null}
+
           <div
             ref={treeContainerRef}
-            className="sidebar-content"
+            data-drop-dir=""
+            className={`sidebar-content${dropDir === '' ? ' is-drop-target-root' : ''}`}
             tabIndex={0}
             onKeyDown={handleTreeKeyDown}
+            onDragEnter={handleTreeDragEnter}
+            onDragOver={handleTreeDragOver}
+            onDragLeave={handleTreeDragLeave}
+            onDrop={handleTreeDrop}
             onContextMenu={(event) => {
               event.preventDefault();
               setSelectedPath(null);
+              setSelectedPaths(new Set());
+              setAnchorPath(null);
               setContextMenu({
                 x: Math.min(event.clientX, window.innerWidth - 260),
                 y: Math.min(event.clientY, window.innerHeight - 300),
@@ -971,6 +1554,23 @@ export function SideBar({
 
           <div className="context-menu-separator" />
 
+          {contextTarget ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="context-menu-item"
+              aria-label={`Seret ${getNativeDragPaths(contextTarget.path).length} item ke aplikasi lain`}
+              title="Tahan lalu seret ke browser atau aplikasi lain"
+              onPointerDown={(event) => handleNativeDragPointerDown(event, contextTarget.path)}
+              onClick={(event) => event.preventDefault()}
+            >
+              <span>Seret ke aplikasi lain</span>
+              <span className="shortcut-hint">
+                {getNativeDragPaths(contextTarget.path).length} item · tahan &amp; seret
+              </span>
+            </button>
+          ) : null}
+
           <button
             type="button"
             role="menuitem"
@@ -978,11 +1578,10 @@ export function SideBar({
             onClick={() => {
               const rel = contextTarget ? contextTarget.path : '';
               setContextMenu(null);
-              void copyPathToSystemClipboard(rel, true);
+              void copySelectedPaths(true, rel);
             }}
           >
             <span>Copy Path</span>
-            <span className="shortcut-hint">Ctrl+Alt+C</span>
           </button>
 
           <button
@@ -992,11 +1591,10 @@ export function SideBar({
             onClick={() => {
               const rel = contextTarget ? contextTarget.path : '';
               setContextMenu(null);
-              void copyPathToSystemClipboard(rel, false);
+              void copySelectedPaths(false, rel);
             }}
           >
             <span>Copy Relative Path</span>
-            <span className="shortcut-hint">Ctrl+Shift+Alt+C</span>
           </button>
 
           {contextTarget ? (

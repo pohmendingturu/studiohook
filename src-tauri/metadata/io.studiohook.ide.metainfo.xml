@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.studiohook.ide</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <name>StudioHook</name>
+  <summary>Editor kode desktop untuk Fedora Workstation</summary>
+  <developer id="io.studiohook">
+    <name>StudioHook</name>
+  </developer>
+  <url type="homepage">https://github.com/pohmendingturu/studiohook</url>
+  <description>
+    <p>StudioHook adalah editor kode desktop dengan workspace Explorer, editor, dan terminal terpadu.</p>
+  </description>
+  <launchable type="desktop-id">StudioHook.desktop</launchable>
+  <provides>
+    <binary>studiohook</binary>
+  </provides>
+  <icon type="stock">studiohook</icon>
+  <categories>
+    <category>Development</category>
+    <category>IDE</category>
+  </categories>
+</component>

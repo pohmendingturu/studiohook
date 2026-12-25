@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
+import { startDrag as startWaylandFileDrag, type CallbackPayload as NativeFileDragPayload } from '@vasakgroup/plugin-drag-and-drop-wayland';
 
 export interface CommandError {
   code: string;
@@ -27,6 +28,8 @@ export interface AppSettings {
     ligatures: boolean;
     tabSize: number;
     wordWrap: boolean;
+    autoRenameTag: boolean;
+    formatOnSave: boolean;
   };
   terminal: {
     fontSize: number;
@@ -45,6 +48,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     ligatures: false,
     tabSize: 2,
     wordWrap: false,
+    autoRenameTag: false,
+    formatOnSave: false,
   },
   terminal: {
     fontSize: 13.5,
@@ -78,6 +83,12 @@ export interface FileDocument {
   name: string;
   language: string;
   content: string;
+}
+
+export interface ImageFileData {
+  mimeType: string;
+  base64: string;
+  sizeBytes: number;
 }
 
 export interface SaveAsSelection {
@@ -126,10 +137,39 @@ export interface DocumentSymbolNode {
   children: DocumentSymbolNode[];
 }
 
+export interface WorkspaceSymbolResult {
+  name: string;
+  kind: string;
+  filePath: string;
+  line: number;
+  column: number;
+  detail?: string;
+}
+
 export interface LspStartStatus {
   available: boolean;
   serverName: string;
+  capabilities: LspServerCapabilities;
   message?: string;
+}
+
+export interface LspServerCapabilities {
+  diagnostics: boolean;
+  completion: boolean;
+  hover: boolean;
+  definition: boolean;
+}
+
+export interface LspServerAvailability {
+  language: string;
+  available: boolean;
+  serverName: string | null;
+  capabilities: LspServerCapabilities;
+}
+
+export async function listLspServers(): Promise<LspServerAvailability[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<LspServerAvailability[]>('lsp_list_servers');
 }
 
 export interface LspDiagnosticItem {
@@ -263,6 +303,8 @@ function normalizedPreviewSettings(settings: AppSettings): AppSettings {
         ? Math.min(8, Math.max(1, settings.editor.tabSize))
         : defaults.editor.tabSize,
       wordWrap: settings.editor.wordWrap,
+      autoRenameTag: settings.editor.autoRenameTag === true,
+      formatOnSave: settings.editor.formatOnSave === true,
     },
     terminal: {
       fontSize: Number.isFinite(settings.terminal.fontSize)
@@ -302,6 +344,17 @@ export async function saveSettings(settings: AppSettings): Promise<AppSettings> 
   return invoke<AppSettings>('save_settings', { settings });
 }
 
+export interface FormatDocumentResult {
+  formatted: boolean;
+  content: string;
+  message: string | null;
+}
+
+export async function formatDocument(filePath: string, content: string): Promise<FormatDocumentResult> {
+  if (!isTauriRuntime()) return { formatted: false, content, message: 'Formatter hanya tersedia di aplikasi desktop.' };
+  return invoke<FormatDocumentResult>('format_document', { filePath, content });
+}
+
 export async function getRuntimeEnvironment(): Promise<RuntimeEnvironment> {
   if (!isTauriRuntime()) {
     return {
@@ -318,6 +371,19 @@ export async function getRuntimeEnvironment(): Promise<RuntimeEnvironment> {
 export async function startWindowDragging(): Promise<void> {
   if (!isTauriRuntime()) return;
   await getCurrentWindow().startDragging();
+}
+
+export async function startNativeFileDrag(
+  absolutePaths: string[],
+  onEvent?: (payload: NativeFileDragPayload) => void,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error('Drag native hanya tersedia di aplikasi desktop StudioHook.');
+  }
+  if (absolutePaths.length === 0) {
+    throw new Error('Tidak ada berkas yang dipilih untuk diseret.');
+  }
+  await startWaylandFileDrag(absolutePaths, undefined, { mode: 'copy' }, onEvent);
 }
 
 export async function minimizeWindow(): Promise<void> {
@@ -420,6 +486,16 @@ export async function readFileContent(filePath: string): Promise<FileDocument> {
     } satisfies CommandError;
   }
   return invoke<FileDocument>('read_file_content', { filePath });
+}
+
+export async function readImageFile(filePath: string): Promise<ImageFileData> {
+  if (!isTauriRuntime()) {
+    throw {
+      code: 'WEB_PREVIEW',
+      message: 'Jalankan dengan npm run tauri dev untuk membaca gambar lokal.',
+    } satisfies CommandError;
+  }
+  return invoke<ImageFileData>('read_image_file', { filePath });
 }
 
 export async function writeFileContent(
@@ -694,6 +770,65 @@ export async function onPtyExit(callback: (event: { terminalId: string }) => voi
   });
 }
 
+export type TerminalActivitySource = 'internal_pty' | 'external_proc' | 'agent_hook';
+export type TerminalActivityStatus = 'running' | 'done' | 'error' | 'queued';
+export interface TerminalActivity {
+  taskId: string;
+  sessionId: string;
+  source: TerminalActivitySource;
+  agentName?: 'codex' | 'claude' | 'gemini';
+  icon: string;
+  name: string;
+  argument: string;
+  status: TerminalActivityStatus;
+  startedAtMs: number;
+  endedAtMs?: number;
+  exitCode?: number;
+  effectiveCwd: string;
+  retryable: boolean;
+}
+
+export async function getActiveTerminalActivities(activeWorkspacePath: string | null): Promise<TerminalActivity[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<TerminalActivity[]>('get_active_terminal_activities', { activeWorkspacePath });
+}
+
+export async function retryTerminalActivity(taskId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('retry_terminal_activity', { taskId });
+}
+
+export async function onTerminalActivityUpdated(callback: (activity: TerminalActivity) => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<TerminalActivity>('terminal-activity-updated', (event) => callback(event.payload));
+}
+
+export type AgentTurnStatus = 'working' | 'done' | 'error';
+export type AgentTurnSource = 'agent_hook' | 'agent_child_proc';
+export type AgentName = 'codex' | 'claude' | 'gemini' | 'aider';
+export interface AgentTurn {
+  turnKey: string;
+  agent: AgentName;
+  sessionId: string;
+  turnId?: string;
+  status: AgentTurnStatus;
+  source: AgentTurnSource;
+  effectiveCwd: string;
+  startedAtMs: number;
+  endedAtMs?: number;
+  durationMs?: number;
+}
+
+export async function getActiveAgentTurns(activeWorkspacePath: string | null): Promise<AgentTurn[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<AgentTurn[]>('get_active_agent_turns', { activeWorkspacePath });
+}
+
+export async function onAgentTurnUpdated(callback: (turn: AgentTurn) => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<AgentTurn>('agent-turn-updated', (event) => callback(event.payload));
+}
+
 export async function parseDocumentOutline(
   filePath: string,
   content: string,
@@ -707,6 +842,11 @@ export async function parseDocumentOutline(
     content,
     edits,
   });
+}
+
+export async function searchWorkspaceSymbols(query: string, limit?: number): Promise<WorkspaceSymbolResult[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<WorkspaceSymbolResult[]>('search_workspace_symbols', { query, limit: limit ?? null });
 }
 
 export async function closeDocumentOutline(filePath: string): Promise<void> {
@@ -724,6 +864,12 @@ export async function lspDidOpen(
     return {
       available: false,
       serverName: 'none',
+      capabilities: {
+        diagnostics: false,
+        completion: false,
+        hover: false,
+        definition: false,
+      },
     };
   }
   return invoke<LspStartStatus>('lsp_did_open', { filePath, content });

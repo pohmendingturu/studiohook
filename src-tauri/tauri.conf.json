@@ -30,6 +30,13 @@
   "bundle": {
     "active": true,
     "targets": ["rpm"],
+    "linux": {
+      "rpm": {
+        "files": {
+          "/usr/share/metainfo/io.studiohook.ide.metainfo.xml": "metadata/io.studiohook.ide.metainfo.xml"
+        }
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

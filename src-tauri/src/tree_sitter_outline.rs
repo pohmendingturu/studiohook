@@ -1,8 +1,10 @@
 use crate::workspace::{
-    get_locked_workspace_root, validate_relative_subpath, AppState, CommandError,
+    get_locked_workspace_root, validate_relative_subpath, AppState, CommandError, IGNORED_DIRS,
+    MAX_FILE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
 use std::path::Path;
 use tree_sitter::{InputEdit, Language, Node, Parser, Point, Tree};
 
@@ -32,6 +34,28 @@ pub struct DocumentSymbolNode {
     pub end_line: usize,
     pub end_column: usize,
     pub children: Vec<DocumentSymbolNode>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSymbolResult {
+    pub name: String,
+    pub kind: String,
+    pub file_path: String,
+    pub line: usize,
+    pub column: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+const MAX_SYMBOL_QUERY_CHARS: usize = 128;
+const MAX_SYMBOL_RESULTS: usize = 200;
+const MAX_SYMBOL_FILES_SCANNED: usize = 10_000;
+const MAX_SYMBOL_DEPTH: usize = 32;
+
+fn valid_symbol_query(query: &str) -> bool {
+    let len = query.trim().chars().count();
+    (1..=MAX_SYMBOL_QUERY_CHARS).contains(&len)
 }
 
 struct CachedSyntaxTree {
@@ -155,6 +179,162 @@ fn extract_symbols_for_tree(
         "typescript" | "tsx" | "javascript" => collect_js_ts_symbols(root, source, false),
         _ => Vec::new(),
     }
+}
+
+fn collect_symbol_matches(
+    symbols: &[DocumentSymbolNode],
+    query: &str,
+    file_path: &str,
+    results: &mut Vec<WorkspaceSymbolResult>,
+    limit: usize,
+) {
+    for symbol in symbols {
+        if results.len() >= limit {
+            return;
+        }
+        if symbol.name.to_lowercase().contains(query)
+            || symbol
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.to_lowercase().contains(query))
+        {
+            results.push(WorkspaceSymbolResult {
+                name: symbol.name.clone(),
+                kind: symbol.kind.clone(),
+                file_path: file_path.to_string(),
+                line: symbol.start_line,
+                column: symbol.start_column,
+                detail: symbol.detail.clone(),
+            });
+        }
+        collect_symbol_matches(&symbol.children, query, file_path, results, limit);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_symbol_files(
+    root: &Path,
+    directory: &Path,
+    depth: usize,
+    scanned: &mut usize,
+    manager: &mut TreeSitterManager,
+    query: &str,
+    results: &mut Vec<WorkspaceSymbolResult>,
+    limit: usize,
+) -> Result<(), CommandError> {
+    if depth > MAX_SYMBOL_DEPTH || *scanned >= MAX_SYMBOL_FILES_SCANNED || results.len() >= limit {
+        return Ok(());
+    }
+    let entries = fs::read_dir(directory).map_err(|_| {
+        CommandError::new(
+            "SYMBOL_SEARCH_ERROR",
+            "Gagal membaca berkas workspace untuk pencarian simbol.",
+        )
+    })?;
+    for entry in entries {
+        if *scanned >= MAX_SYMBOL_FILES_SCANNED || results.len() >= limit {
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if IGNORED_DIRS.contains(&name) {
+                continue;
+            }
+            scan_symbol_files(
+                root,
+                &path,
+                depth + 1,
+                scanned,
+                manager,
+                query,
+                results,
+                limit,
+            )?;
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        let Some(relative) = relative.to_str().map(|s| s.replace('\\', "/")) else {
+            continue;
+        };
+        if resolve_language_for_path(&relative).is_none() {
+            continue;
+        }
+        *scanned += 1;
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canonical.starts_with(root) {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&canonical) else {
+            continue;
+        };
+        let symbols = manager.parse_document(&relative, &content, None)?;
+        collect_symbol_matches(&symbols, query, &relative, results, limit);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn search_workspace_symbols(
+    state: tauri::State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<WorkspaceSymbolResult>, CommandError> {
+    let root = get_locked_workspace_root(&state)?;
+    let query = query.trim().to_lowercase();
+    if !valid_symbol_query(&query) {
+        return Err(CommandError::new(
+            "SYMBOL_QUERY_INVALID",
+            "Query simbol harus berisi 1–128 karakter.",
+        ));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = fs::canonicalize(&root).map_err(|_| {
+            CommandError::new(
+                "WORKSPACE_UNAVAILABLE",
+                "Workspace tidak tersedia untuk pencarian simbol.",
+            )
+        })?;
+        let result_limit = limit.unwrap_or(100).clamp(1, MAX_SYMBOL_RESULTS);
+        let mut manager = TreeSitterManager::default();
+        let mut results = Vec::new();
+        let mut scanned = 0;
+        scan_symbol_files(
+            &root,
+            &root,
+            0,
+            &mut scanned,
+            &mut manager,
+            &query,
+            &mut results,
+            result_limit,
+        )?;
+        Ok(results)
+    })
+    .await
+    .map_err(|_| CommandError::new("SYMBOL_SEARCH_ERROR", "Pencarian simbol gagal."))?
 }
 
 fn node_text(node: Node<'_>, source: &[u8]) -> Option<String> {
@@ -478,6 +658,14 @@ pub fn close_document_outline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_workspace_symbol_queries() {
+        assert!(valid_symbol_query("main"));
+        assert!(valid_symbol_query(&"x".repeat(MAX_SYMBOL_QUERY_CHARS)));
+        assert!(!valid_symbol_query("  "));
+        assert!(!valid_symbol_query(&"x".repeat(MAX_SYMBOL_QUERY_CHARS + 1)));
+    }
 
     #[test]
     fn extracts_rust_symbols_and_incremental_edits() {

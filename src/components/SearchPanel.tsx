@@ -26,6 +26,7 @@ interface SearchPanelProps {
   onOpenWorkspace: () => void;
   onSelectMatch: (filePath: string, line: number, column: number) => void;
   onReplaceCompleted: (modifiedFiles: string[]) => Promise<void>;
+  onAuthorizeEdit: (folderPath: string, title: string, run: () => Promise<void>) => Promise<boolean>;
 }
 
 function getParentFolderLabel(filePath: string): string {
@@ -64,6 +65,7 @@ export function SearchPanel({
   onOpenWorkspace,
   onSelectMatch,
   onReplaceCompleted,
+  onAuthorizeEdit,
 }: SearchPanelProps) {
   const [query, setQuery] = useState('');
   const [replacement, setReplacement] = useState('');
@@ -174,20 +176,24 @@ export function SearchPanel({
     setConfirmReplaceAll(false);
 
     try {
-      const response = await replaceInWorkspace(
-        {
-          query,
-          folderPath: folderScope.trim() || undefined,
-          caseSensitive,
-          wholeWord,
-        },
-        replacement,
-      );
-
-      await onReplaceCompleted(response.modifiedFiles);
+      const result: { current?: { totalReplacements: number; modifiedFiles: string[] } } = {};
+      const allowed = await onAuthorizeEdit(folderScope.trim(), 'Ganti semua teks', async () => {
+        const response = await replaceInWorkspace(
+          {
+            query,
+            folderPath: folderScope.trim() || undefined,
+            caseSensitive,
+            wholeWord,
+          },
+          replacement,
+        );
+        result.current = response;
+        await onReplaceCompleted(response.modifiedFiles);
+      });
+      if (!allowed || !result.current) return;
       await executeSearch();
       setStatusNotice(
-        `Mengganti ${response.totalReplacements} kecocokan di ${response.modifiedFiles.length} berkas.`,
+        `Mengganti ${result.current.totalReplacements} kecocokan di ${result.current.modifiedFiles.length} berkas.`,
       );
     } catch (err) {
       const msg =

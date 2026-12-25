@@ -2,13 +2,14 @@ use crate::lsp::LspManager;
 use crate::pty::PtyRegistry;
 use crate::recent_projects;
 use crate::settings::SettingsStore;
+use crate::terminal_activity::ActivityState;
 use crate::tree_sitter_outline::TreeSitterManager;
 use crate::watcher::{set_workspace_watcher, take_workspace_watcher, WorkspaceWatcher};
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::fs;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -31,6 +32,9 @@ pub(crate) const IGNORED_DIRS: &[&str] = &[
     ".next",
     "__pycache__",
 ];
+const DISPLAY_ONLY_IGNORED_DIRS: &[&str] =
+    &["node_modules", "dist", "target", ".next", "__pycache__"];
+const MAX_DISPLAY_ONLY_SUBDIRS: usize = 500;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,6 +82,14 @@ pub struct FileDocument {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ImageFileData {
+    pub mime_type: String,
+    pub base64: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SaveAsSelection {
     pub path: String,
     pub workspace_path: String,
@@ -97,6 +109,7 @@ pub struct AppState {
     pub workspace_root: Mutex<Option<PathBuf>>,
     pub watcher: Mutex<Option<WorkspaceWatcher>>,
     pub pty: Mutex<PtyRegistry>,
+    pub activity: ActivityState,
     pub tree_sitter: Mutex<TreeSitterManager>,
     pub lsp: Mutex<LspManager>,
 }
@@ -575,17 +588,29 @@ fn scan_directory_recursive(
         let rel_path = to_relative_posix(root, &entry_path)?;
 
         if file_type.is_dir() {
-            if IGNORED_DIRS.contains(&file_name.as_str()) {
+            if file_name == ".git" {
                 continue;
+            } else if DISPLAY_ONLY_IGNORED_DIRS.contains(&file_name.as_str()) {
+                let children = scan_display_only_subdirs(root, &entry_path, depth + 1)?;
+                nodes.push(FileNode {
+                    name: file_name,
+                    path: rel_path,
+                    kind: "directory".to_string(),
+                    language: None,
+                    children: Some(children),
+                });
+            } else if IGNORED_DIRS.contains(&file_name.as_str()) {
+                continue;
+            } else {
+                let children = scan_directory_recursive(root, &entry_path, depth + 1)?;
+                nodes.push(FileNode {
+                    name: file_name,
+                    path: rel_path,
+                    kind: "directory".to_string(),
+                    language: None,
+                    children: Some(children),
+                });
             }
-            let children = scan_directory_recursive(root, &entry_path, depth + 1)?;
-            nodes.push(FileNode {
-                name: file_name,
-                path: rel_path,
-                kind: "directory".to_string(),
-                language: None,
-                children: Some(children),
-            });
         } else if file_type.is_file() {
             nodes.push(FileNode {
                 name: file_name,
@@ -603,6 +628,49 @@ fn scan_directory_recursive(
         _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
     });
 
+    Ok(nodes)
+}
+
+fn scan_display_only_subdirs(
+    root: &Path,
+    directory: &Path,
+    depth: usize,
+) -> Result<Vec<FileNode>, CommandError> {
+    if depth >= MAX_TREE_DEPTH {
+        return Ok(Vec::new());
+    }
+
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Ok(Vec::new());
+    };
+
+    // Inspect at most 5,000 raw entries before sorting and capping visible folders.
+    let raw_entry_limit = MAX_DISPLAY_ONLY_SUBDIRS.saturating_mul(10);
+    let mut nodes = Vec::new();
+    for entry in entries.take(raw_entry_limit).flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" {
+            continue;
+        }
+        let path = to_relative_posix(root, &entry.path())?;
+        nodes.push(FileNode {
+            name,
+            path,
+            kind: "directory".to_string(),
+            language: None,
+            children: Some(Vec::new()),
+        });
+    }
+
+    nodes.sort_by_key(|node| node.name.to_lowercase());
+    nodes.truncate(MAX_DISPLAY_ONLY_SUBDIRS);
     Ok(nodes)
 }
 
@@ -925,6 +993,104 @@ pub async fn read_file_content(
     })
     .await
     .map_err(|_| CommandError::new("IO_ERROR", "Gagal membaca berkas."))?
+}
+
+fn image_mime_type(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied();
+        let third = chunk.get(2).copied();
+        encoded.push(TABLE[(first >> 2) as usize] as char);
+        encoded.push(TABLE[(((first & 0x03) << 4) | second.unwrap_or(0) >> 4) as usize] as char);
+        if let Some(second) = second {
+            encoded
+                .push(TABLE[(((second & 0x0f) << 2) | third.unwrap_or(0) >> 6) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+        if let Some(third) = third {
+            encoded.push(TABLE[(third & 0x3f) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+    }
+    encoded
+}
+
+#[tauri::command]
+pub async fn read_image_file(
+    state: tauri::State<'_, AppState>,
+    file_path: String,
+) -> Result<ImageFileData, CommandError> {
+    const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+    let allowed_root = get_locked_workspace_root(&state)?;
+    let rel_path = validate_relative_subpath(&file_path)?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let candidate = allowed_root.join(&rel_path);
+        let mime_type = image_mime_type(&candidate).ok_or_else(|| {
+            CommandError::new("UNSUPPORTED_IMAGE", "Format gambar tidak didukung.")
+        })?;
+        let canonical_root = canonical_workspace_root(&allowed_root)?;
+        let canonical_file = fs::canonicalize(&candidate)
+            .map_err(|_| CommandError::new("FILE_NOT_FOUND", "Berkas gambar tidak ditemukan."))?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return Err(CommandError::new(
+                "ACCESS_DENIED",
+                "Akses berkas di luar workspace ditolak.",
+            ));
+        }
+
+        let metadata = fs::metadata(&canonical_file)
+            .map_err(|_| CommandError::new("IO_ERROR", "Gagal membaca metadata gambar."))?;
+        if !metadata.is_file() {
+            return Err(CommandError::new(
+                "INVALID_PATH",
+                "Target bukan berkas gambar.",
+            ));
+        }
+        if metadata.len() > MAX_IMAGE_BYTES {
+            return Err(CommandError::new(
+                "FILE_TOO_LARGE",
+                "Ukuran gambar melebihi batas 20 MB.",
+            ));
+        }
+        let file = fs::File::open(&canonical_file)
+            .map_err(|_| CommandError::new("IO_ERROR", "Gagal membaca gambar."))?;
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take(MAX_IMAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| CommandError::new("IO_ERROR", "Gagal membaca gambar."))?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(CommandError::new(
+                "FILE_TOO_LARGE",
+                "Ukuran gambar melebihi batas 20 MB.",
+            ));
+        }
+        let size_bytes = bytes.len() as u64;
+        Ok(ImageFileData {
+            mime_type: mime_type.to_string(),
+            base64: encode_base64(&bytes),
+            size_bytes,
+        })
+    })
+    .await
+    .map_err(|_| CommandError::new("IO_ERROR", "Gagal membaca gambar."))?
 }
 
 #[tauri::command]
@@ -1293,6 +1459,90 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn tree_shows_ignored_directories_and_only_their_first_level_subdirectories() {
+        let workspace = TestDirectory::new();
+        for folder in [
+            "node_modules",
+            "dist",
+            ".git",
+            "target",
+            ".next",
+            "__pycache__",
+        ] {
+            fs::create_dir(workspace.path().join(folder))
+                .expect("test directory should be created");
+            fs::write(workspace.path().join(folder).join("inside.txt"), "content")
+                .expect("test file should be created");
+        }
+        for folder in ["node_modules", "dist", "target", ".next"] {
+            for child in ["react", "vite"] {
+                let child_path = workspace.path().join(folder).join(child);
+                fs::create_dir(&child_path).expect("first-level directory should be created");
+                fs::create_dir(child_path.join("nested"))
+                    .expect("second-level directory should be created");
+                fs::write(child_path.join("nested").join("deep.txt"), "content")
+                    .expect("second-level file should be created");
+                fs::write(child_path.join("direct.txt"), "content")
+                    .expect("first-level file should be created");
+            }
+        }
+        fs::write(
+            workspace.path().join("__pycache__").join("module.pyc"),
+            "bytecode",
+        )
+        .expect("pyc test file should be created");
+
+        let nodes = scan_directory_recursive(workspace.path(), workspace.path(), 0)
+            .expect("workspace tree should be scanned");
+
+        for folder in ["node_modules", "dist", "target", ".next", "__pycache__"] {
+            let node = nodes
+                .iter()
+                .find(|node| node.name == folder)
+                .expect("display-only directory should be visible");
+            assert_eq!(node.kind, "directory");
+            let children = node
+                .children
+                .as_ref()
+                .expect("folder children should be present");
+            if folder == "__pycache__" {
+                assert!(children.is_empty());
+                continue;
+            }
+            assert_eq!(children.len(), 2);
+            assert!(children.iter().all(|child| child.kind == "directory"));
+            assert!(children
+                .iter()
+                .all(|child| child.children.as_ref().is_some_and(Vec::is_empty)));
+            assert!(!children
+                .iter()
+                .any(|child| child.path.ends_with("direct.txt")));
+        }
+
+        for folder in [".git"] {
+            assert!(!nodes.iter().any(|node| node.name == folder));
+        }
+    }
+
+    #[test]
+    fn display_only_subdirectory_scan_is_capped() {
+        let workspace = TestDirectory::new();
+        let parent = workspace.path().join("node_modules");
+        fs::create_dir(&parent).expect("parent directory should be created");
+        for index in 0..=MAX_DISPLAY_ONLY_SUBDIRS {
+            fs::create_dir(parent.join(format!("sub-{index:04}")))
+                .expect("subdirectory should be created");
+        }
+
+        let children = scan_display_only_subdirs(workspace.path(), &parent, 1)
+            .expect("display-only subdirectories should be scanned");
+        assert_eq!(children.len(), MAX_DISPLAY_ONLY_SUBDIRS);
+        assert!(children
+            .iter()
+            .all(|child| child.children.as_ref().is_some_and(Vec::is_empty)));
     }
 
     #[test]

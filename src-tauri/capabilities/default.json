@@ -12,6 +12,7 @@
     "core:window:allow-close",
     "dialog:allow-open",
     "clipboard-manager:allow-read-text",
-    "clipboard-manager:allow-write-text"
+    "clipboard-manager:allow-write-text",
+    "drag-and-drop-wayland:default"
   ]
 }

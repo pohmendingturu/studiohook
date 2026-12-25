@@ -1,0 +1,159 @@
+.key-reveal {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 23px;
+  max-width: min(520px, 78vw);
+  padding: 1px 7px;
+  border: 1px solid var(--key-reveal-accent);
+  border-radius: var(--key-reveal-radius);
+  background: var(--key-reveal-bg);
+  color: var(--key-reveal-color);
+  vertical-align: middle;
+  box-sizing: border-box;
+  font-size: var(--key-reveal-font-size);
+  line-height: 1.35;
+}
+
+.key-reveal--inline {
+  margin-inline: 2px;
+  gap: 5px;
+  padding-inline: 7px 6px;
+}
+
+.key-reveal__key-icon {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  color: var(--key-reveal-color);
+  transition: color 170ms ease-out, transform 170ms ease-out;
+}
+
+.key-reveal__key-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 19px;
+  height: 19px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.key-reveal[data-revealed='true'] .key-reveal__key-icon {
+  color: var(--key-reveal-accent);
+  transform: rotate(-12deg);
+}
+
+.key-reveal__key-trigger:focus-visible {
+  outline: 2px solid var(--key-reveal-accent);
+  outline-offset: 1px;
+}
+
+.key-reveal__value,
+.key-reveal__action {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 20px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--radius-pill, 9999px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: color 160ms ease-out, background-color 160ms ease-out, opacity 160ms ease-out;
+}
+
+.key-reveal__action > svg:not(.key-reveal__countdown) {
+  position: relative;
+  z-index: 1;
+}
+
+.key-reveal__countdown {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  transform: rotate(-90deg);
+  pointer-events: none;
+}
+
+.key-reveal__countdown circle {
+  fill: none;
+  stroke: var(--key-reveal-accent);
+  stroke-width: 1.5;
+  stroke-dasharray: 50.3;
+  stroke-dashoffset: 0;
+  animation: key-reveal-countdown var(--key-reveal-duration) linear forwards;
+}
+
+@keyframes key-reveal-countdown {
+  to { stroke-dashoffset: 50.3; }
+}
+
+.key-reveal__value {
+  min-width: 24px;
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  letter-spacing: 0.035em;
+}
+
+.key-reveal__action:hover,
+.key-reveal__value:hover {
+  background: var(--surface-hover);
+  color: var(--key-reveal-accent);
+}
+
+.key-reveal__action:focus-visible,
+.key-reveal__value:focus-visible {
+  outline: 2px solid var(--key-reveal-accent);
+  outline-offset: 1px;
+}
+
+.key-reveal__action:disabled,
+.key-reveal__value:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
+.key-reveal__status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .key-reveal__value,
+  .key-reveal__action {
+    transition: none;
+  }
+
+  .key-reveal__key-icon {
+    transition: none;
+    transform: none;
+  }
+
+  .key-reveal[data-revealed='true'] .key-reveal__key-icon {
+    transform: none;
+  }
+
+  .key-reveal__countdown circle {
+    animation: none;
+    stroke-dashoffset: 0;
+  }
+}

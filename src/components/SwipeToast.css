@@ -1,0 +1,76 @@
+.toast-viewport {
+  position: fixed;
+  z-index: 2000;
+  right: 18px;
+  bottom: 34px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  max-height: calc(100vh - 56px);
+  overflow: visible;
+  pointer-events: none;
+}
+
+.swipe-toast {
+  position: relative;
+  min-height: 56px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 42px 14px 16px;
+  overflow: hidden;
+  color: var(--gb-fg);
+  background: var(--surface-sidebar);
+  border: 1px solid var(--gb-bg2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+  font-size: 13px;
+  pointer-events: auto;
+  touch-action: pan-y;
+  transition: transform 160ms ease-out, opacity 160ms ease-out;
+  cursor: grab;
+}
+
+.swipe-toast:active { cursor: grabbing; }
+.swipe-toast.is-success, .swipe-toast.is-info { --swipe-fuse: var(--gb-green); }
+.swipe-toast.is-warning, .swipe-toast.is-error { --swipe-fuse: var(--gb-red); }
+
+.swipe-toast-copy { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.swipe-toast-copy strong { color: var(--gb-fg); font-size: 14px; font-weight: 600; }
+.swipe-toast-copy span { color: var(--gb-fg-muted); font-size: 13px; overflow-wrap: anywhere; }
+
+.swipe-toast-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  color: var(--gb-fg-muted);
+  background: transparent;
+  border-radius: 50%;
+}
+
+.swipe-toast-close:hover, .swipe-toast-close:focus-visible { color: var(--gb-fg); background: var(--surface-hover); }
+.swipe-toast-close:focus-visible { outline: 2px solid var(--swipe-fuse); outline-offset: 1px; }
+
+.swipe-toast-fuse {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 2px;
+  background: var(--swipe-fuse);
+  transform-origin: left center;
+  animation: swipe-toast-burn linear forwards;
+}
+
+.swipe-toast.is-paused .swipe-toast-fuse { animation-play-state: paused; }
+
+@keyframes swipe-toast-burn { to { transform: scaleX(0); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .swipe-toast, .swipe-toast-fuse { transition: none; animation: none; }
+}
